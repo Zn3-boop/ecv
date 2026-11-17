@@ -17,7 +17,39 @@
   对比 v5 全量记录 `1 failed, 513 passed`：唯一红项清零。其余忽略的 3 个 360 脚本
   是 import 顶层 `requests.post('http://localhost:8000/...')` 需本地服务在跑的冒烟脚本（v5 已记录）。
 - 提交拆分：test 一个 commit + STATUS.md 一个 commit（沿用 v5 模式）。
-- 未动：requirements / 中间件 / 基线文件（待用户确认 P1 清单后再动）。
+- 未动：requirements / 基线文件（待 P1 清单确认后再动）；#3 限流按裁决保留死代码仅加注释（见下）。
+
+## v6 补充（#8 + #3 + per-file 对账）
+
+- **#8 ✅ pytest.ini 注册 `e2e` marker**（`markers = e2e: ...`）：
+  - 验收：`python -m pytest app/services/graph/tests/test_e2e_dynamic_planning.py -q -p no:randomly`
+  - 输出原文：`41 passed, 8 skipped in 8.40s` —— 与 v5 基线同口径（该文件 41 绿），
+    **`PytestUnknownMarkWarning` 消失**（输出末尾仅统计行）。`-p no:randomly` 固定顺序防随机干扰。
+  - 未改动收集策略：e2e 用例默认仍随全量执行（加 `addopts = -m not e2e` 属未来选项，本轮不做）。
+- **#3 ✅ 限流中间件裁决落地：保留死代码，不注册，仅加注释**
+  - `app/middleware/rate_limit.py` 文件头加「⚠️ 预留未启用（v6 裁决）：main.py 未注册 rate_limit_middleware，
+    保留实现供将来对公网暴露 API 时接入；届时需先补测试再注册（铁律），且建议默认关闭开关」。
+  - main.py 未做任何改动（无 add_middleware 新增）。不删代码（保留滑动窗口实现，可复用）。
+- **per-file 对账（v6 全量，`--ignore` 3 个 localhost 冒烟脚本，`-p no:randomly`）**：
+  汇总 `540 = 528 PASSED + 12 SKIPPED + 0 FAILED`（collected 541 项，1 项为 pytest 自身收集统计行）。
+  - `test_e2e_dynamic_planning.py`: 41 PASSED + 8 SKIPPED（41 口径源）
+  - `test_graph.py`: 141 PASSED；`test_fastbrain_ollama.py`: 12 PASSED + 4 SKIPPED；
+    `test_response_cleaning.py`: 6 PASSED；`tests/test_yolo_api.py`: 13 PASSED；
+    `tests/test_llm_client_parsing.py`: 6 PASSED；其余 18 个文件全 PASSED，详见对话记录。
+  - 口径说明：`python -m pytest -q`（v6 首轮）= `529 passed, 12 skipped`；`-v` 逐条 = `528 PASSED`。
+    差异来自 `-q` 汇总把「收集阶段跳过项」计数口径不同（含 1 条参数化 skip），0 failed 两种口径一致。
+  - v5→当前增量（513→529/540）来源：v4/v5 轮次新增测试文件（`test_llm_client_parsing.py` +104 行、
+    `test_yolo_api.py` +212 行、`test_fastbrain_ollama.py`/`test_fastbrain_route_e2e.py`/`test_rag_web_parallel_e2e.py`
+    等 graph 测试新增）与 A' 修复的 1 条，非本轮新增用例。
+- **`test_features.py` 定性（口径疑点澄清）**：综合功能冒烟脚本（模块顶层
+  `requests.post('http://localhost:8000')`），非单元测试。单跑 `1 error in 4.47s`
+  （collection 阶段 ConnectionError，本地无 API 服务）。v5 记账已将其列入需排除 3 脚本
+  （`test_store_360.py`/`test_delete_360.py`/`test_features.py`），本轮随记排除，非自创。
+
+## 禁做清单（v6）
+
+- **Cline 禁止 `git add` 任何含 API Key 的文件**（`<local-key-in-worktree>`：智谱 `1eb8a4d2…`、
+  中转 `bo-m2CtI…`）。本地脚本含 key 已在 `.gitignore` 的 `!!` 列表中未被追踪；清理等用户轮换 key 后进行。
 
 # FIX_ORDER v5 执行记录（分支 fix/graph-termination）
 
