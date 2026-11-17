@@ -1073,51 +1073,64 @@ class TestTextStepNotRoutedToPlot:
             f"步骤快照: {[(it.get('step_index'), it.get('tool_name', '')) for it in items]}"
         )
 # ============================================================
-# 追加片段：TestNoFakeScreenshotRemedy （FIX_ORDER v2 第3条验收）
-# 现象：补救逻辑对所有失败工具统一走 content:generate。截图失败生成一篇
-#       「截图失败，无法提供图片」的文档，content_length 达标，被判定为有效
-#       替代交付物，原任务转 skipped，计划终态 partial → 用字数冒充内容。
-# 修复：_pick_remedy_tool(failed_tool) -> tuple[str, dict] | None 语义等价映射；
-#       image:screenshot / browser:* → None（不追加补救，原任务保持 blocked）。
-# 注：不走 e2e 关键词路由 —— task1「截图本地项目文档」含"文档"二字会被
-#     need_file_gen 宽泛词(既有行为)抢先路由到 content:generate，根本到不了
-#     image:screenshot。因此本测试直测 task_plan_collect_node 的补救决策层
-#     （同现有 test_dependency_chain_propagation 模式）。
+# 追加片段：TestOcrPipelineImageTool + TestNoFakeScreenshotRemedy(e2e) （FIX_ORDER v4 第4条验收）
+# 第4条背景：need_file_gen 曾含宽泛单词「文档」，任务1「截图本地项目文档」/任务3
+#   expected_output「摘要文档」全部被 content:generate 抢先截走，image:screenshot 永不触发，
+#   整个 OCR 截图链路死亡，第3条补救守卫在真实链路里不可达（此前只能 collect 层直测）。
+# 修复：删「文档」单词匹配，改为「动词+文档类型」组合；need_image 提到分支最前。
 # ============================================================
-class TestNoFakeScreenshotRemedy:
-    def test_screenshot_failure_has_no_fake_remedy(self):
-        """截图失败 → 无等价补救工具 → 不追加 content:generate 假补救，任务保持 blocked"""
-        from app.services.graph.nodes import _pick_remedy_tool, task_plan_collect_node
-        from app.services.graph.state import init_state
+class TestOcrPipelineImageTool:
+    @pytest.mark.asyncio
+    async def test_ocr_pipeline_screenshot_step_uses_image_tool(self, patch_llm_plan_ocr, patch_tool_execute_ok, patch_rag_ok):
+        """截图步骤必须路由到 image:screenshot，而不是被描述里的「文档」误路由到 content:generate"""
+        graph, state, config = _build_state_and_run_graph(RAW_QUERY_OCR_PIPELINE)
+        result = await graph.ainvoke(state, config=config)
+        items = result.get("task_plan_items", [])
+        screenshot_step = next((x for x in items if "截图" in x.get("description", "")), None)
+        assert screenshot_step is not None, \
+            f"应找到截图步骤: {[x.get('description', '') for x in items]}"
+        assert screenshot_step.get("tool_name", "") == "image:screenshot", (
+            f"截图步骤应路由到 image:screenshot, 实际: {screenshot_step.get('tool_name', '')}; "
+            f"全部步骤: {[(x.get('step_index'), x.get('tool_name', '')) for x in items]}"
+        )
+        # 正向对照：纯 LLM 摘要步骤(expected_output=摘要文档)不得被「文档」误路由到 content:generate
+        summary_step = next((x for x in items if "摘要" in x.get("description", "")), None)
+        if summary_step is not None:
+            assert summary_step.get("tool_name", "") != "content:generate", (
+                f"纯文本摘要步骤不应被误路由到 content:generate, 实际: {summary_step.get('tool_name', '')}"
+            )
 
-        # 先直测映射本身：image:screenshot / browser:* → None（保守，不补救不冒充）
+
+class TestNoFakeScreenshotRemedy:
+    @pytest.mark.asyncio
+    async def test_screenshot_failure_has_no_fake_remedy(self, patch_llm_plan_ocr, patch_tool_execute_screenshot_fail, patch_rag_ok):
+        """链路级(v4)：截图失败 → image:screenshot 触发失败 → blocked + 无 content:generate 假补救"""
+        from app.services.graph.nodes import _pick_remedy_tool
+        # 映射层快速防线（单元级）：image:screenshot / browser:* → None（保守，不补救不冒充）
         assert _pick_remedy_tool("image:screenshot") is None, \
             f"image:screenshot 失败不应有等价补救，实际: {_pick_remedy_tool('image:screenshot')}"
         assert _pick_remedy_tool("browser:search") is None, \
             f"browser:* 失败不应有等价补救，实际: {_pick_remedy_tool('browser:search')}"
-        # 正向对照：algo:plot → content:generate（图→文字说明，语义等价可接受）
         plot_spec = _pick_remedy_tool("algo:plot")
         assert plot_spec is not None and plot_spec[0] == "content:generate", \
             f"algo:plot 失败应映射到 content:generate 文字说明, 实际: {plot_spec}"
 
-        state = init_state(RAW_QUERY_OCR_PIPELINE)
-        state["task_plan_items"] = [
-            {"step_index": 1, "description": "截图本地项目文档", "status": "pending", "depends_on": [], "priority": "P0", "deliverable": "截图文件", "expected_output": "截图文件", "retry_count": 0},
-            {"step_index": 2, "description": "OCR识别文字", "status": "pending", "depends_on": [1], "priority": "P1", "deliverable": "识别文字", "expected_output": "识别文字", "retry_count": 0},
-            {"step_index": 3, "description": "基于OCR结果撰写摘要", "status": "pending", "depends_on": [2], "priority": "P1", "deliverable": "摘要文档", "expected_output": "摘要文档", "retry_count": 0},
-        ]
-        state["task_plan_current_idx"] = 1
-        state["task_plan_results"] = []
-        state["tool_result"] = {"ok": False, "error": "截图失败: 窗口未找到"}
-        state["tool_name"] = "image:screenshot"
-        result = asyncio.run(task_plan_collect_node(state))
+        graph, state, config = _build_state_and_run_graph(RAW_QUERY_OCR_PIPELINE)
+        result = await graph.ainvoke(state, config=config)
         items = result.get("task_plan_items", [])
-        step1 = next((x for x in items if x["step_index"] == 1), None)
-        assert step1 is not None
+        assert len(items) > 0, "任务计划项为空，图未执行"
+        screenshot_step = next((x for x in items if "截图" in x.get("description", "")), None)
+        assert screenshot_step is not None, \
+            f"应找到截图步骤: {[x.get('description', '') for x in items]}"
+        # 链路可达性：截图步骤必须真的触发了 image:screenshot（而非被文档词截走）
+        assert screenshot_step.get("tool_name", "") == "image:screenshot", (
+            f"截图步骤应触发 image:screenshot(链路可达), 实际: {screenshot_step.get('tool_name', '')}; "
+            f"全部步骤: {[(x.get('step_index'), x.get('tool_name', '')) for x in items]}"
+        )
         # 截图失败无等价补救 → 任务保持 blocked（修复单红线：不得转 skipped）
-        assert step1.get("status") == "blocked", (
-            f"截图失败后无等价补救，截图步骤应保持blocked, 实际: {step1.get('status')}; "
-            f"blocked_reason={step1.get('blocked_reason', '')}"
+        assert screenshot_step.get("status") == "blocked", (
+            f"截图失败后无等价补救，截图步骤应保持blocked, 实际: {screenshot_step.get('status')}; "
+            f"blocked_reason={screenshot_step.get('blocked_reason', '')}"
         )
         # 不得出现 content:generate 动态补救步骤
         fake_remedies = [

@@ -1479,21 +1479,41 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
             else:
                 desc_lower = description.lower()
                 output_lower = expected_output.lower()
-                need_file_gen = any(k in desc_lower or k in output_lower for k in (
-                    "生成文档", "生成文件", "word", "ppt", "html", "文档", "材料包", "面试材料",
-                    "简历", "架构图", "mermaid", "流程图",
+                # ⚠️ FIX_ORDER v4 第4条: need_image 语义最确定, 提到分支最前。
+                # 「截图/截屏/screenshot」不会误伤文档/绘图意图, 但「文档」两字词会误伤截图
+                # (任务1「截图本地项目文档」曾因 need_file_gen 的"文档"被抢先路由到 content:generate,
+                #  整个 OCR 截图链路死掉, image:screenshot 一次都不触发)。
+                need_image = any(k in desc_lower or k in output_lower for k in (
+                    "截图", "截屏", "screenshot",
                 ))
-                # FIX_ORDER v2 第2条: 收窄为"动词 + 具体图表类型"组合匹配, 删除宽泛的"图表/绘图/可视化"单词匹配。
+                # FIX_ORDER v2 第2条: needs_plot 收窄为「动词 + 具体图表类型」组合匹配。
                 plot_verbs = ("绘制", "画", "生成", "制作")
                 plot_chart_types = ("饼图", "柱状图", "柱图", "折线图", "线图", "散点图", "面积图", "bar", "pie", "line")
                 need_plot = (
                     any(v in desc_lower or v in output_lower for v in plot_verbs)
                     and any(t in desc_lower or t in output_lower for t in plot_chart_types)
                 )
-                need_image = any(k in desc_lower or k in output_lower for k in (
-                    "截图", "截屏", "screenshot",
-                ))
-                if need_file_gen:
+                # ⚠️ FIX_ORDER v4 第4条: 删除宽泛单词「文档」(与第2条对 need_plot 的处理一致)。
+                # 改为「动词 + 文档类型」组合; word/ppt/html/mermaid/架构图/流程图/简历/材料包
+                # 是明确格式词, 保留单点匹配(不会误伤)。否则「摘要文档」「项目简报文档」等
+                # 交付物描述会永久抢占 if 链首位, 让 algo:plot 和 image:screenshot 永远轮不到。
+                filegen_verbs = ("生成", "输出", "导出", "撰写", "整理成", "写一份")
+                filegen_types = ("word", "docx", "ppt", "html", "报告", "材料包", "简历", "架构图", "mermaid", "流程图")
+                need_file_gen = (
+                    (
+                        any(v in desc_lower or v in output_lower for v in filegen_verbs)
+                        and any(t in desc_lower or t in output_lower for t in filegen_types)
+                    )
+                    or any(k in desc_lower or k in output_lower for k in (
+                        "word", "ppt", "html", "mermaid", "架构图", "流程图", "简历", "材料包",
+                    ))
+                )
+                if need_image:
+                    tool_name_triggered = "image:screenshot"
+                    tool_args_triggered = {"region": "", "output_path": ""}
+                    tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
+                    history_log.append(f"tool_trigger: 任务{next_idx}触发image:screenshot")
+                elif need_file_gen:
                     tool_name_triggered = "content:generate"
                     content_type = "word" if "word" in output_lower else "ppt" if "ppt" in output_lower else "html" if "html" in output_lower else "document"
                     tool_args_triggered = {"task": description, "content_type": content_type}
@@ -1509,11 +1529,6 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                     tool_args_triggered = {"chart_type": chart_type, "title": description[:100]}
                     tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
                     history_log.append(f"tool_trigger: 任务{next_idx}触发algo:plot, chart_type={chart_type}")
-                elif need_image:
-                    tool_name_triggered = "image:screenshot"
-                    tool_args_triggered = {"region": "", "output_path": ""}
-                    tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
-                    history_log.append(f"tool_trigger: 任务{next_idx}触发image:screenshot")
 
         if tool_call_result and exec_ok:
             # ⚠️ FIX_ORDER v2 第2条: 触发工具后把 tool_name/tool_args 写回 item,
