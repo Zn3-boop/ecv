@@ -51,6 +51,42 @@
 - **v5 整份文件回归**：`python -m pytest app/services/graph/tests/test_e2e_dynamic_planning.py -q`
   - 第 1 条后：`34 passed, 8 skipped` → 第 2 条后：`35 passed, 8 skipped` → 第 3 条后：`37 passed, 8 skipped`（第 1 条新测试第一版只收集到 1 个——第二个方法因缩进错误变成模块级函数，修复为类内方法后 2 个全收集）→ 第 4 条后：`41 passed, 8 skipped, 10 warnings in 7.19s`。
   - 8 个 skipped 全部为 langfuse trace 不可用（-rs 确认，环境无 LangFuse 密钥），非断言跳过、非新增。
+- **v5 接口实测联调补丁 ✅（2026-11，goaichat 中转直连实测驱动）**
+  - 起因：云端沙箱直连 `https://llm.goaichat.top/v1` 实测发现 3 风险点——
+    (1) 推理模型 reasoning_content 挤占 token，正文被截断甚至为空
+        （deepseek-v4-flash max_tokens=400 → content 为空、finish_reason=length；qwen3.7-plus 单轮 727 completion 中 646 为 reasoning）；
+    (2) LLM 可能输出 `"tool_name": null`（不是空字符串）；
+    (3) 严格 json_schema（pydantic response_format）在该中转端未验证。
+  - 代码核对结论（比用户报告更严重）：
+    - 风险 (2) 实际是 **ValidationError 整包丢失**：`TaskPlanGlobalItem.tool_name: str` 收到显式 null 时
+      pydantic v2 校验失败（默认值只覆盖字段缺失，不覆盖 null）→ `_extract_json_and_validate` 整包
+      `model_validate_json` 失败 → planner 返回 [] → 整个计划降级单步执行，比「解析踩空」更致命。
+      实测样例 `"tool_name": null` 精确命中；LLM 漏 step_index/description 同样触发。
+    - 风险 (1)：`llm_parse_with_retry` 的 beta.parse 与 create 路径都不传 max_tokens → content 为空时
+      JSON 解析必败 → 计划全丢。
+    - 风险 (3)：`LLM_STRUCTURED_OUTPUT=auto` 已有 beta.parse → create+json 自动降级兜底 → **无需改**（确认即可）。
+  - 改动（风险 1/2 修复，风险 3 确认已有兜底）：
+    - `app/services/llm/client.py`：
+      - `llm_parse_with_retry` 加 `max_tokens: int | None = None` 参数（向后兼容，None=不传），
+        beta.parse 与 chat.completions.create 均透传。
+      - 新增 `TASK_PLAN_MAX_TOKENS`（默认 2000，环境变量可覆盖；联调建议 ≥1200，故留余量）、
+        `TASK_EXECUTE_MAX_TOKENS`（默认 4096）。
+      - `task_plan_global_llm` / `task_plan_sub_plan_llm` 传 `max_tokens=TASK_PLAN_MAX_TOKENS`；
+        `task_execute_llm` 传 `max_tokens=TASK_EXECUTE_MAX_TOKENS`。
+      - `TaskPlanGlobalItem` 字段放宽 + field_validator 归一（permissive parsing）：`step_index` 默认 0、
+        `description`/`expected_output` 默认 ""、`tool_name: str | None`（null→""）、
+        `tool_args: dict[str, Any] | None`（null/非 dict→{}）、`status` 的 null→"pending"
+        （防 "" 参与状态判断导致任务永不执行）。
+      - prompt 微调：要求输出 `{"items": [...]}` 对象（勿裸数组，与 schema 对齐），tool_name 禁止输出 null。
+    - `app/services/graph/nodes.py`（1327 行）：`gi.get("step_index", idx+1)` → `gi.get("step_index") or idx+1`，
+      配合 pydantic 默认 0，防 dict.get 命中 0 覆盖 idx+1 兜底。
+  - 新增单测 `tests/test_llm_client_parsing.py`（纯 ASCII 无 BOM 依赖，6 条）：null 归一、缺失字段默认、
+    status:null→pending、合法值透传、planner token 预算 ≥1200、max_tokens 透传到 create（auto 降级路径）。
+  - 验收：
+    - `python -m pytest tests/test_llm_client_parsing.py -q` → `6 passed in 1.43s`
+    - 回归 `python -m pytest app/services/graph/tests/test_e2e_dynamic_planning.py -q` → `41 passed, 8 skipped, 10 warnings in 9.45s`（与 v5 基线一致，0 回归）
+  - 🔑 安全提醒：实测 API key 已在对话明文出现，**测完建议轮换**；仓库未写入任何 key。
+  - 余留：真实 LLM 端到端（base_url + key 接 planner 真实跑一条）仍待本机联调，见「v6 建议·联调项」。
 
 ## 红项（本轮新确认，v5 未动）
 
@@ -173,8 +209,10 @@
   本轮第 6 条 5 个随机 seed 均未复现 → 判定为低概率顺序/状态依赖（疑似 SQLite 记忆库残留 /
   mock LLM 调用计数），暂不追；根因未定位，不可视为已修复。
 - 真实 LLM 模式下 planner 是否产出 tool_name/tool_args：v5 第 1 条已改 schema（TaskPlanGlobalItem
-  加字段，默认空值 parser 容错）+ prompt 要求 + nodes.py 透传，但本环境无真实 LLM 调用，
-  产出可靠性未实测，留待联调验证。
+  加字段 + prompt 要求 + nodes.py 透传），v5 接口实测（goaichat 中转）已确认该链路能产出可解析结构化
+  JSON（含 tool_name/tool_args，json_object 模式被接受），且已针对实测暴露的
+  `tool_name: null` / 缺字段 / reasoning 截断问题做了容错（见「v5 接口实测联调补丁」）。
+  **本机端到端（真实 planner 跑一条 query 断言字段落入 task_plan_items）仍未执行，留待联调。**
 
 ## 下一轮第一条（v6 建议）
 
@@ -186,7 +224,11 @@
 - **待拍板（需用户决策后实施）：`test_response_cleaning.py::test_voice_command_response_cleaning_removes_internal_markers`**
   基线红（详情见「红项」段）。方案 A'（改测试对齐产品现状）推荐；方案 B（voice.py 接 run_agent_workflow）改动大、
   违背快路径设计。**本次未动。**
-- **联调项**：真实 LLM 模式下 planner 的 `tool_name`/`tool_args` 产出可靠性（v5 第 1 条 schema/prompt/透传已就位）。
+- **联调项**：本机真实 LLM 端到端一条（`LLM_BASE_URL=https://llm.goaichat.top/v1` + key + `LLM_MODEL=qwen3.7-plus`
+  接 planner，断言每步 `tool_name`/`tool_args` 落进 `task_plan_items`）。接口链路口径已实测（json_object 被接受、
+  结构化字段可产出），`tool_name:null`/缺字段/reasoning 截断三风险已由 v5 联调补丁容错；顺带验证
+  `LLM_STRUCTURED_OUTPUT` 在此中转的行为（beta.parse 成功与否）以决定默认值是否改为 false。
+  注意：**测试 key 已明文出现在对话，联调后轮换**。
 
 ## 备注
 
