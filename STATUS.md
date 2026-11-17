@@ -3,6 +3,64 @@
 基准：当前工作区（非 HEAD）。v4 从提交工作区起步，完成第 0/4/5/6 条。
 铁律约束：不修改任何现有测试断言；只允许新增测试；结论必须带证据。
 
+# FIX_ORDER v5 执行记录（分支 fix/graph-termination）
+
+基准：`git log --oneline -3` = `a81c650 docs(status): v4 轮次记录（含提交未拆分债务）` ← `1b59b1b fix(graph): 收窄 need_file_gen 宽泛词，截图链路可达 + TestOcrPipelineImageTool 链路级验收` ← `91d8ce5`。
+铁律约束：不修改任何现有测试断言；只允许新增测试；结论必须带证据；新增测试先只跑一次。
+环境：PowerShell 5.1（无 &&，用 ;）；测试文件 UTF-8 BOM（校验用 encoding='utf-8-sig'）；单测试运行 `python -m pytest <file>::<class>::<test> -q`。
+
+## 本轮完成（v5）
+
+- **第 0 步 ✅ 提交拆分（用户确认：不拆 91d8ce5；剩余 v4 变更拆两个 commit）**
+  - `git log --oneline -3` 输出原文：`a81c650 docs(status): v4 轮次记录（含提交未拆分债务）` / `1b59b1b fix(graph): 收窄 need_file_gen 宽泛词，截图链路可达 + TestOcrPipelineImageTool 链路级验收` / `91d8ce5 fix(graph): 终止 blocked 自环 + planner 优先读显式 tool_name + 补救语义等价守卫`
+  - `git status --short` 为空（工作区干净）。第 4 条之后所有 v5 改动从此起步。
+
+- **第 1 条 ✅ planner 输出结构化 step（tool_name + tool_args），显式分支复活**
+  - 背景：`nodes.py` 1472 行「优先读显式 tool_name」是死代码——所有 mock 计划无 tool_name 字段 → 恒走关键词兜底。
+  - 改 `app/services/llm/client.py`：`TaskPlanGlobalItem` 加 `tool_name: str = ""`、`tool_args: dict[str, Any] = Field(default_factory=dict)`（239–242 行）；`task_plan_global_llm` prompt 加结构化输出要求（276–281 行）。parser 默认值天然容错 LLM 未输出。
+  - 改 `app/services/graph/nodes.py`：`plan_steps` 分支（1280–1282 行）与 `global_items` 分支（1326–1329 行）透传 `tool_name`/`tool_args`——此前 global_items 构造 items 时丢弃这两个字段，显式分支根本读不到。
+  - 新增验收测试 `TestExplicitToolNameRouting`（测试文件 1175–1281 行）：
+    - `test_explicit_tool_name_takes_priority`：描述含「绘制饼图」(关键词→algo:plot) 但显式 `tool_name="rag_retrieve"` → 断言路由为 rag_retrieve；显式 content:generate + tool_args 原样到达。
+    - `test_explicit_tool_name_empty_falls_back_to_keywords`：无 tool_name 的纯文本步骤不被关键词误路由（tool_name=="")，兜底分支保留。
+  - 验收命令：`python -m pytest app/services/graph/tests/test_e2e_dynamic_planning.py::TestExplicitToolNameRouting -q`
+  - 输出原文：`2 passed, 10 warnings in 2.71s`；`TestTextStepNotRoutedToPlot` 仍 `1 passed, 2.53s`（关键词兜底覆盖未破坏）。
+  - 诚实记录：真实 LLM 是否产出 tool_name/tool_args 本环境无法验证（无真实 LLM），schema/prompt 已改，可靠性留待联调。
+
+- **第 2 条 ✅ `_pick_remedy_tool` 对 `content:*` 不再返回空 `{}` args**
+  - 改 `app/services/graph/nodes.py`（44–69 行）：签名加 `original_args: dict | None = None`、`task_description: str = ""`（带默认值，单参调用向后兼容）；`content:*` 分支返回 `{...original_args, "task": task_description or original_args.get("task","")}`。
+  - 两处调用点透传当前失败任务的 `tool_args` + `description`：not is_ok 路径（1670–1672 行）、is_degraded 路径（1706–1708 行）。
+  - 新增验收测试 `TestPickRemedyToolContentArgs::test_pick_remedy_tool_content_preserves_args`（测试文件 1262 行起）：content 补救保留 content_type、task 优先 task_description；单参调用兼容；image:screenshot/browser:* 仍 None。
+  - 验收命令：`python -m pytest ...::TestPickRemedyToolContentArgs -q`
+  - 输出原文：`1 passed, 10 warnings in 0.23s`；`TestNoFakeScreenshotRemedy` 仍 `1 passed`。
+
+- **第 3 条 ✅ `is_remedy: bool` 字段替代中文子串启发式，副作用修复**
+  - 改 `app/services/graph/state.py`：`TaskPlanItemModel` 加 `is_remedy: bool = False`（277 行）；`validate_task_plan_items` safe_item 兜底分支补 `is_remedy`（319 行）。
+  - 改 `app/services/graph/nodes.py`：两处 `is_self_remedy` 改为 `bool(it.get("is_remedy", False))`（1675、1713 行）、两处 `remedy_count` 改为 `sum(x.get("is_remedy", False))`（1676、1714 行）；两处补救 append 加 `"is_remedy": True`（1690、1728 行）；**删除全部** `"解决任务"/"修复任务" in description` 判断（搜索确认 0 处残留）。
+  - 新增验收测试 `TestRemedyFieldReplacesHeuristic`（测试文件 1316 行起）：
+    - `test_remedy_field_replaces_heuristic`：描述含「修复任务」但 `is_remedy=False` 的真实步骤失败后仍能获得补救（旧启发式会误判为自补救 → 永远拿不到补救）。
+    - `test_remedy_step_failure_does_not_cascade_new_logic`：`is_remedy=True` 的补救步骤自身失败不再追加新补救（防级联，读字段版本）。
+  - 验收命令：`python -m pytest ...::TestRemedyFieldReplacesHeuristic -q`
+  - 输出原文：`2 passed, 10 warnings in 0.23s`；`TestCircuitBreakerAndFallback::test_plot_failure_adds_text_fallback_step` 仍 `1 passed`、`TestNoFakeScreenshotRemedy` 仍 `1 passed`。
+
+- **第 4 条 ✅（可选，前三条顺利故执行）blocked 分支对齐 post_validate_gate**
+  - 改 `app/services/graph/nodes.py`（1923–1927 行）：`route_after_task_plan` 的 `blocked/partial` 分支在 `tool_name` 为空后、进 `memory_persist_node` 前，补 `if state.get("last_error"): return "post_validate_gate"`——与 completed 分支对齐，阻塞收尾的 run 也做交付物校验。
+  - 新增验收测试 `TestRouteBlockedPostValidate`（测试文件 1407 行起，4 方法）：blocked+last_error→post_validate_gate；blocked 无 last_error→memory_persist_node（不回归）；partial+last_error→post_validate_gate；blocked+tool_name→仍先 collect。
+  - 验收命令：`python -m pytest ...::TestRouteBlockedPostValidate -q`
+  - 输出原文：`4 passed, 10 warnings in 0.16s`。
+
+- **v5 整份文件回归**：`python -m pytest app/services/graph/tests/test_e2e_dynamic_planning.py -q`
+  - 第 1 条后：`34 passed, 8 skipped` → 第 2 条后：`35 passed, 8 skipped` → 第 3 条后：`37 passed, 8 skipped`（第 1 条新测试第一版只收集到 1 个——第二个方法因缩进错误变成模块级函数，修复为类内方法后 2 个全收集）→ 第 4 条后：`41 passed, 8 skipped, 10 warnings in 7.19s`。
+  - 8 个 skipped 全部为 langfuse trace 不可用（-rs 确认，环境无 LangFuse 密钥），非断言跳过、非新增。
+
+## 红项（本轮新确认，v5 未动）
+
+- `test_response_cleaning.py::test_voice_command_response_cleaning_removes_internal_markers`（基线红，非本轮引入）：
+  - 实测输出原文：`1 failed, 5 passed in 95.44s`；失败断言 `assert 'chrome.exe' in payload['reply']`，实际 reply `'已规划 2 个任务：获取系统 CPU 与基础运行信息, 查看高 CPU 占用进程'`。
+  - 决定性证据：`voice.py` 第 57 行 `from app.services.llm.orchestrator import run_agent_workflow` 但**全文件零调用点**（Select-String 仅命中 import 行）。`/voice/command` 三种意图快路径（system_monitor 920–940 / desktop_control 942–955 / search_only 957–971）和 LLM 分解路径（973–1053）都不调用它 → 测试 mock 空转。
+  - 用户预设「方案 A：mock parse_user_command 让 fall-through」**不可行**——voice.py 不存在任何漏到 run_agent_workflow 的路径。
+  - 替代方案 A'（只改测试，不动产品）：该测试的语义假设（mock voice.run_agent_workflow）已与产品架构脱节；intent=system_monitor + transcript「帮我看下 CPU 状态」实际走本地快路径，回复必然「已规划 2 个任务」。改为直接验证快路径真实回复（不含内部标记 + review_notes 为空 + tts_content 经 cleaner 清理）可让测试与产品一致。impact：只改 test_response_cleaning.py 61–100 行。
+  - 方案 B（改产品）：让 voice.py「LLM 情景区」接入 run_agent_workflow（替代现在 973–1053 的 generate_structured 本地分解），快路径 reply 也过同样的 cleaning 通道。impact：voice.py 行为改变，改动大、风险高，且当前 voice 快路径本来就是刻意绕过 LLM 的设计。
+  - 推荐：方案 A'（测试是基线上就错的那一个，产品行为符合设计）。**待用户拍板后实施，本次未改任何测试/产品代码。**
 ## 本轮完成
 
 - 第 1 条 ✅ 图能终止（blocked→planner 自环 + remedy 级联修复）
@@ -106,40 +164,29 @@
 
 ## 已知未修（不是已修复）
 
-- `_pick_remedy_tool` 对 `content:*` 返回 `(original_tool, {})`——空 args：补救步骤拿 `{}` 去调
-  `content:generate`，没有 task、没有 content_type，要么生成垃圾要么直接失败。应把原始 tool_args
-  传进来，或至少塞一个基于原任务的 task 描述。当前无测试覆盖该路径（第 3 条测试只覆盖
-  `image:screenshot`→None、`browser:*`→None、`algo:*`→content:generate）。
-- 第 2 条「显式 tool_name」分支从未被执行过：所有 mock 计划（`_make_global_plan_qinghai()` 等）里
-  根本没有 `tool_name` 字段 → `explicit_tool_name` 恒为空 → 永远走 else 的关键词兜底。真实 LLM 模式下
-  planner 是否产出 tool_name 取决于 prompt / structured output schema，无人验证过。若 schema 没这字段，
-  第 2 条只做了一半。需第 7 条：让 planner LLM 输出结构化 step（每 step 带 tool_name + tool_args）。
-- `is_self_remedy` 用中文子串 `"解决任务"/"修复任务" in description` 判断，是脆弱启发式。
-  副作用：任何描述里恰好含「修复任务」的真实计划步骤会被误判为补救步骤，永远拿不到补救。
-  正解：item 加显式 `is_remedy: bool` 字段，planner 追加补救时打标，判断时读字段。本轮未动。
-- `blocked` 分支直接去 `memory_persist_node`，跳过了 `post_validate_gate`（completed 分支有
-  `if state.get("last_error"): return "post_validate_gate"`，blocked 分支没有）。阻塞收尾的 run
-  不做交付物校验。当前无测试覆盖，设计缺口。
-- `remedy_count < MAX_REMEDY_STEPS` 是全局计数（按 "解决任务/修复任务" 描述统计），不是单链计数。
-  三条互不相干的补救共用同一个 3 的额度，mock 场景够用，真实场景会误伤。
+- `remedy_count < MAX_REMEDY_STEPS` 仍是全局计数，不是单链计数：三条互不相干的补救共用同一个 3 的额度，
+  mock 场景够用，真实场景会误伤。v5 第 3 条把它从「描述子串统计」改成「is_remedy 字段统计」，但额度本身仍全局。
 - 整个图没有「本次 run 转了多少圈」的显式记录：第 1 条让 blocked→memory_persist_node 截断自环，
   但没有 state 里的显式计数器。若真实场景下 planner/executor 间还有别的环（非 blocked 条），
   依然只能靠 GraphRecursionError 发现；recursion_limit 是崩溃兜底，不该当正常退出路径。
 - `test_final_deliverable_exists` 曾现「同代码一次红(3.99s, memory_summary为空)一次绿(2.22s)」。
   本轮第 6 条 5 个随机 seed 均未复现 → 判定为低概率顺序/状态依赖（疑似 SQLite 记忆库残留 /
   mock LLM 调用计数），暂不追；根因未定位，不可视为已修复。
+- 真实 LLM 模式下 planner 是否产出 tool_name/tool_args：v5 第 1 条已改 schema（TaskPlanGlobalItem
+  加字段，默认空值 parser 容错）+ prompt 要求 + nodes.py 透传，但本环境无真实 LLM 调用，
+  产出可靠性未实测，留待联调验证。
 
-## 下一轮第一条（v5 建议，按用户反馈选 B：进取路线）
+## 下一轮第一条（v6 建议）
 
-- **P0：让 planner 的 LLM 输出结构化 step（每 step 带 `tool_name` + `tool_args`），兑现第 2 条
-  「优先读显式 tool_name」**——否则 `if explicit_tool_name:` 永远是死代码（mock 计划里没有这字段，
-  真实 LLM 是否产出完全未知）。参照 LangGraph Plan-and-Execute：planner 输出结构化计划，executor
-  直接消费 tool_name/tool_args，不再依赖中文关键词字符串包含推断。
-  - 顺带修 `_pick_remedy_tool` 对 `content:*` 返回空 `{}` args 的问题：透传原始 tool_args 或
-    塞一个基于原任务的 task 描述。
-- **P1（独立小改动）：** `TaskPlanItemModel` 增加 `is_remedy: bool = False` 字段；`_pick_remedy_tool`
-  追加的补救步骤置 `is_remedy=True`；`is_self_remedy` 判断改为读字段（删除中文子串启发式），
-  并补充测试：描述含「修复任务」字样的真实任务不被误判为补救、仍然有资格获得补救。
+- **P1：`remedy_count` 全局计数 → 单链计数**。当前 `remedy_count = sum(is_remedy)` 是全图累计，三条互不相干的
+  补救共用同一个 `MAX_REMEDY_STEPS` 额度，真实场景会误伤（比如 3 个独立失败任务各需要 1 次补救，
+  第 3 个拿不到）。正解：按补救链（`remedy_for` 溯源）计数，`remedy_for == it.step_index` 已有字段可用。
+- **P2：显式圈数计数器**。给 state 加 `loop_count` / `correction_loop_count` 之类字段，planner/executor 每次
+  经过自增，超过阈值走 `error_fallback_node`——把 recursion_limit 从「崩溃兜底」降级为「纯防御」。
+- **待拍板（需用户决策后实施）：`test_response_cleaning.py::test_voice_command_response_cleaning_removes_internal_markers`**
+  基线红（详情见「红项」段）。方案 A'（改测试对齐产品现状）推荐；方案 B（voice.py 接 run_agent_workflow）改动大、
+  违背快路径设计。**本次未动。**
+- **联调项**：真实 LLM 模式下 planner 的 `tool_name`/`tool_args` 产出可靠性（v5 第 1 条 schema/prompt/透传已就位）。
 
 ## 备注
 
