@@ -1324,7 +1324,7 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                 items = []
                 for idx, gi in enumerate(global_items):
                     items.append({
-                        "step_index": gi.get("step_index", idx + 1),
+                        "step_index": gi.get("step_index") or idx + 1,
                         "agent": "",
                         "action": "",
                         "description": gi.get("description", ""),

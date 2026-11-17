@@ -7,7 +7,7 @@ import os
 from typing import Any, Type, TypeVar
 
 from openai import AsyncOpenAI, APIError, APIConnectionError, APITimeoutError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +61,14 @@ def _lf_span(name: str, input_data: dict[str, Any] | None = None):
 
 T = TypeVar("T", bound=BaseModel)
 
+# ⚠️ FIX_ORDER v5 联调(2026-11, goaichat 中转实测): 推理模型(reasoning 模型)会先把大量 token 花在
+# reasoning_content 上, max_tokens 不足时 content 为空(finish_reason=length) → 结构化 JSON 解析必败 → 整个计划丢失。
+# 实测参考: deepseek-v4-flash 在 max_tokens=400 时 content 为空(400 token 全为 reasoning);
+#           qwen3.7-plus 单轮 727 completion token 中 646 是 reasoning。
+# 因此 planner 相关调用必须留足 max_tokens(联调建议 >=1200, 此处默认给余量, 可用环境变量覆盖)。
+TASK_PLAN_MAX_TOKENS: int = int(os.environ.get("TASK_PLAN_MAX_TOKENS", "2000"))
+TASK_EXECUTE_MAX_TOKENS: int = int(os.environ.get("TASK_EXECUTE_MAX_TOKENS", "4096"))
+
 client: AsyncOpenAI | None = None
 
 
@@ -92,6 +100,7 @@ async def llm_parse_with_retry(
     resp_model: Type[T],
     max_retry: int = 2,
     timeout: float | None = None,
+    max_tokens: int | None = None,
 ) -> tuple[T | None, dict]:
     c = get_llm_client()
     model_name = os.environ.get("LLM_MODEL", "gpt-4o-mini")
@@ -105,6 +114,7 @@ async def llm_parse_with_retry(
                         model=model_name,
                         messages=[{"role": "user", "content": prompt}],
                         response_format=resp_model,
+                        max_tokens=max_tokens,
                     )
                     if timeout is not None:
                         resp = await asyncio.wait_for(coro, timeout=timeout)
@@ -136,6 +146,7 @@ async def llm_parse_with_retry(
             coro = c.chat.completions.create(
                 model=model_name,
                 messages=[{"role": "user", "content": full_prompt}],
+                max_tokens=max_tokens,
             )
             if timeout is not None:
                 resp = await asyncio.wait_for(coro, timeout=timeout)
@@ -232,14 +243,33 @@ class RewriteAgentInputOutput(BaseModel):
 
 
 class TaskPlanGlobalItem(BaseModel):
-    step_index: int
-    description: str
-    expected_output: str
+    # ⚠️ FIX_ORDER v5 联调(2026-11, goaichat 中转实测): LLM 可能把 tool_name 输出为 JSON null、
+    # 漏掉 step_index/description/expected_output。pydantic 显式 null 会触发 ValidationError
+    # (默认值只在字段缺失时生效, 不覆盖 null) → 整包 items 校验失败 → 全部计划丢失。
+    # 因此字段全部放宽为 Optional+默认值, 并用 field_validator 归一 (permissive parsing)。
+    # 空字符串=纯LLM步骤(不调工具); 空dict=无参数。
+    step_index: int = Field(default=0, ge=0, description="序号,从1开始;LLM缺失时默认0并由nodes按idx+1兜底")
+    description: str = Field(default="", description="任务描述,要具体可执行;LLM缺失时为空")
+    expected_output: str = Field(default="", description="该任务预期产出物;LLM缺失时为空")
     status: str = Field(default="pending", description="pending/completed")
-    # ⚠️ FIX_ORDER v5 第1条: 让 planner 输出结构化 step。tool_name/tool_args 允许为空:
-    # 空字符串=纯LLM步骤(不调工具); 空dict=无参数。parser 默认值天然容错 LLM 未输出。
-    tool_name: str = Field(default="", description="该步骤要调用的工具名(如 rag_retrieve/algo:plot/content:generate/image:screenshot)，纯LLM步骤留空字符串")
-    tool_args: dict[str, Any] = Field(default_factory=dict, description="工具参数JSON对象，纯LLM步骤留空对象{}")
+    tool_name: str | None = Field(default="", description="该步骤要调用的工具名(如 rag_retrieve/algo:plot/content:generate/image:screenshot)，纯LLM步骤留空字符串")
+    tool_args: dict[str, Any] | None = Field(default_factory=dict, description="工具参数JSON对象，纯LLM步骤留空对象{}")
+
+    @field_validator("tool_name", mode="before")
+    @classmethod
+    def _normalize_tool_name(cls, v: Any) -> str:
+        return "" if v is None else str(v)
+
+    @field_validator("tool_args", mode="before")
+    @classmethod
+    def _normalize_tool_args(cls, v: Any) -> dict[str, Any]:
+        return {} if v is None else (v if isinstance(v, dict) else {})
+
+    # status 归一回 pending, 避免 nodes 层以 "" 参与状态判断导致任务永不执行
+    @field_validator("status", mode="before")
+    @classmethod
+    def _normalize_status(cls, v: Any) -> str:
+        return "pending" if v is None else str(v)
 
 
 class TaskPlanGlobalOutput(BaseModel):
@@ -270,19 +300,21 @@ async def task_plan_global_llm(raw_query: str) -> list[dict[str, Any]]:
             f"你是长任务规划Agent。根据用户原始任务，生成一份全局总计划。\n"
             f"任务：{raw_query}\n\n"
             f"要求：\n"
-            f"- 输出JSON数组，每一项是一个TaskPlanGlobalItem\n"
+            f"- 输出JSON对象: {{\"items\": [每一项 TaskPlanGlobalItem]}}，不要输出裸数组\n"
             f"- step_index: 序号，从1开始\n"
             f"- description: 任务描述，要具体可执行\n"
             f"- expected_output: 该任务预期产出物\n"
             f"- status: pending\n"
             f"- tool_name: 该步骤需要显式调用的工具名（如 rag_retrieve / algo:plot / content:generate /\n"
             f"  image:screenshot / web:search），步骤本身不需要调用工具时输出空字符串\"\"；\n"
-            f"  判定规则——描述里有明确工具诉求(检索/绘图/生成文件/截图)才填，纯LLM思考类步骤一律留空\n"
+            f"  判定规则——描述里有明确工具诉求(检索/绘图/生成文件/截图)才填，纯LLM思考类步骤一律留空，禁止输出 JSON null\n"
             f"- tool_args: 对应工具的参数JSON对象，无工具或无需参数时输出空对象{{}}\n"
             f"- 规划规则：任务要有先后依赖顺序；不要合并任务；每一项产出物对应一个任务\n"
             f"schema {TaskPlanGlobalOutput.model_json_schema()}"
         )
-        parsed, _ = await llm_parse_with_retry(prompt, TaskPlanGlobalOutput)
+        parsed, _ = await llm_parse_with_retry(
+            prompt, TaskPlanGlobalOutput, max_tokens=TASK_PLAN_MAX_TOKENS,
+        )
         latency_ms = int((asyncio.get_event_loop().time() - t0) * 1000)
         if parsed is None:
             span.update(output={"ok": False, "items": 0}, metadata={"latency_ms": latency_ms})
@@ -304,7 +336,9 @@ async def task_plan_sub_plan_llm(pending_task: dict[str, Any], history_log: list
             f"- steps：子步骤列表，每个包含 sub_step_index、description、success_criteria、risk\n"
             f"schema {SubPlanOutput.model_json_schema()}"
         )
-        parsed, _ = await llm_parse_with_retry(prompt, SubPlanOutput)
+        parsed, _ = await llm_parse_with_retry(
+            prompt, SubPlanOutput, max_tokens=TASK_PLAN_MAX_TOKENS,
+        )
         latency_ms = int((asyncio.get_event_loop().time() - t0) * 1000)
         if parsed is None:
             span.update(output={"ok": False}, metadata={"latency_ms": latency_ms})
@@ -341,6 +375,7 @@ async def task_execute_llm(task_description: str, sub_plan: dict[str, Any], expe
                     model=model_name,
                     messages=[{"role": "user", "content": prompt}],
                     timeout=timeout,
+                    max_tokens=TASK_EXECUTE_MAX_TOKENS,
                 )
                 content = resp.choices[0].message.content or ""
                 latency_ms = int((asyncio.get_event_loop().time() - t0) * 1000)
