@@ -59,21 +59,17 @@ def test_chat_response_cleaning_removes_internal_markers():
 
 
 def test_voice_command_response_cleaning_removes_internal_markers():
-    mocked_result = {
-        'reply': '```markdown\n# CPU 诊断\n| 进程 | 占用 |\n| --- | --- |\n| chrome.exe | 82% |\n| node.exe | 34% |\n\n请先检查 CPU 占用最高的进程，并在确认后结束异常进程。\n```',
-        'review_notes': '审核备注：内容合规',
-        'review_source': 'rule',
-        'used_system_context': True,
-        'used_voice_context': True,
-    }
-
+    # A' 快路径：/voice/command 对「帮我看下 CPU 状态」走本地快路径
+    # （intent=system_monitor → parse_user_command 命中 2 个命令 → commands 分支直接生成
+    # 「已规划 N 个任务」回复），不进入 agent workflow（voice.py 对 run_agent_workflow
+    # 零调用点，属 v5 红项结论）。此处不再 mock run_agent_workflow——它就是死绑定。
     mocked_tts = {
         'audio_base64': '',
         'mime_type': 'audio/mpeg',
         'provider': 'browser',
     }
 
-    with patch('app.api.voice.run_agent_workflow', new=AsyncMock(return_value=mocked_result)), patch(
+    with patch(
         'app.api.voice.voice_provider.synthesize_text',
         new=AsyncMock(return_value=mocked_tts),
     ):
@@ -88,16 +84,26 @@ def test_voice_command_response_cleaning_removes_internal_markers():
 
     assert response.status_code == 200
     payload = response.json()
+
+    # 1. 对外播报文本只保留任务摘要，无内部调试标记（快路径真实回复格式）
     assert payload['reply'].startswith('# CPU 诊断') is False
-    assert 'chrome.exe' in payload['reply']
-    assert payload['review_notes'] == ''
+    assert '已规划 2 个任务' in payload['reply']
+    assert 'chrome.exe' not in payload['reply']
+    assert 'internal_marker' not in payload['reply']
+    assert 'debug_log' not in payload['reply']
+    _assert_no_internal_markers(payload['reply'])
+
+    # 2. 快路径无人工复核内容，review_notes 必须为空
+    assert payload['review_notes'] in (None, '')
+
+    # 3. 语音播报内容经清洗：与对外播报正文一致（含语音前缀）、无调试信息
     assert payload['tts_required'] is True
     assert payload['tts_content']
+    assert payload['reply'] in payload['tts_content']
     assert '|' not in payload['tts_content']
     assert payload['speech_text'] == payload['tts_content']
-    _assert_no_internal_markers(payload['reply'])
-    _assert_no_internal_markers(payload['speech_text'])
     _assert_no_internal_markers(payload['tts_content'])
+    _assert_no_internal_markers(payload['speech_text'])
 
 
 def test_chat_context_compression_avoids_full_history_injection():
