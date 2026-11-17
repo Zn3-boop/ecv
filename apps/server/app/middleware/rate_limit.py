@@ -2,6 +2,10 @@
 内存限流中间件：基于 IP + 路径 的滑动窗口限流。
 生产环境建议替换为 Redis + lua脚本 或 API Gateway 限流。
 
+⚠️ 预留未启用（v6 裁决）：本文件当前是死代码——main.py 未注册
+rate_limit_middleware。保留实现供将来对公网暴露 API 时接入；届时需
+先补测试再注册（铁律：一次一条、改完有证据），且建议默认关闭开关。
+
 环境变量：
   RATE_LIMIT_ENABLED  - 是否启用限流（默认 true）
   RATE_LIMIT_RPS      - 每秒请求数上限（默认 10）
