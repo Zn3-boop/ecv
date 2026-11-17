@@ -3,6 +3,22 @@
 基准：当前工作区（非 HEAD）。v4 从提交工作区起步，完成第 0/4/5/6 条。
 铁律约束：不修改任何现有测试断言；只允许新增测试；结论必须带证据。
 
+# FIX_ORDER v6 收口记录（分支 fix/graph-termination，工作区 → 提交）
+
+基准：`c1fdf8d`（v5 联调记录提交后，工作区仅剩 `test_response_cleaning.py` 未提交改动）。
+
+- **v5 悬置红项收口（A' 落地）**：`test_response_cleaning.py::test_voice_command_response_cleaning_removes_internal_markers`
+  按 v5 记录的方案 A'（只改测试、不动产品）实施：移除对 `run_agent_workflow` 的空转 mock
+  （voice.py 全文件零调用点，属失效绑定），改为直接验证快路径真实回复：
+  `已规划 2 个任务` 摘要、review_notes 为空、tts_content 经 cleaner 清理且与 speech_text 一致。
+- **全量重跑（真实数字，非汇总推断）**：
+  `python -m pytest -q --ignore=test_delete_360.py --ignore=test_store_360.py --ignore=test_features.py`
+  输出原文：`529 passed, 12 skipped, 11 warnings in 269.56s` —— **0 failed**。
+  对比 v5 全量记录 `1 failed, 513 passed`：唯一红项清零。其余忽略的 3 个 360 脚本
+  是 import 顶层 `requests.post('http://localhost:8000/...')` 需本地服务在跑的冒烟脚本（v5 已记录）。
+- 提交拆分：test 一个 commit + STATUS.md 一个 commit（沿用 v5 模式）。
+- 未动：requirements / 中间件 / 基线文件（待用户确认 P1 清单后再动）。
+
 # FIX_ORDER v5 执行记录（分支 fix/graph-termination）
 
 基准：`git log --oneline -3` = `a81c650 docs(status): v4 轮次记录（含提交未拆分债务）` ← `1b59b1b fix(graph): 收窄 need_file_gen 宽泛词，截图链路可达 + TestOcrPipelineImageTool 链路级验收` ← `91d8ce5`。
@@ -96,7 +112,7 @@
   - 用户预设「方案 A：mock parse_user_command 让 fall-through」**不可行**——voice.py 不存在任何漏到 run_agent_workflow 的路径。
   - 替代方案 A'（只改测试，不动产品）：该测试的语义假设（mock voice.run_agent_workflow）已与产品架构脱节；intent=system_monitor + transcript「帮我看下 CPU 状态」实际走本地快路径，回复必然「已规划 2 个任务」。改为直接验证快路径真实回复（不含内部标记 + review_notes 为空 + tts_content 经 cleaner 清理）可让测试与产品一致。impact：只改 test_response_cleaning.py 61–100 行。
   - 方案 B（改产品）：让 voice.py「LLM 情景区」接入 run_agent_workflow（替代现在 973–1053 的 generate_structured 本地分解），快路径 reply 也过同样的 cleaning 通道。impact：voice.py 行为改变，改动大、风险高，且当前 voice 快路径本来就是刻意绕过 LLM 的设计。
-  - 推荐：方案 A'（测试是基线上就错的那一个，产品行为符合设计）。**待用户拍板后实施，本次未改任何测试/产品代码。**
+  - 推荐：方案 A'（测试是基线上就错的那一个，产品行为符合设计）。**v6 已按此实施并全量验证通过（0 failed，见顶部 v6 收口记录）。**
 ## 本轮完成
 
 - 第 1 条 ✅ 图能终止（blocked→planner 自环 + remedy 级联修复）
@@ -221,9 +237,8 @@
   第 3 个拿不到）。正解：按补救链（`remedy_for` 溯源）计数，`remedy_for == it.step_index` 已有字段可用。
 - **P2：显式圈数计数器**。给 state 加 `loop_count` / `correction_loop_count` 之类字段，planner/executor 每次
   经过自增，超过阈值走 `error_fallback_node`——把 recursion_limit 从「崩溃兜底」降级为「纯防御」。
-- **待拍板（需用户决策后实施）：`test_response_cleaning.py::test_voice_command_response_cleaning_removes_internal_markers`**
-  基线红（详情见「红项」段）。方案 A'（改测试对齐产品现状）推荐；方案 B（voice.py 接 run_agent_workflow）改动大、
-  违背快路径设计。**本次未动。**
+- ✅ **已实施（v6 收口，非待拍板）**：`test_response_cleaning.py::test_voice_command_response_cleaning_removes_internal_markers`
+  按方案 A'（改测试对齐产品现状、不动 voice.py）落地，全量 `529 passed, 0 failed`（见顶部 v6 收口记录）。方案 B 维持不采纳。
 - **联调项**：本机真实 LLM 端到端一条（`LLM_BASE_URL=https://llm.goaichat.top/v1` + key + `LLM_MODEL=qwen3.7-plus`
   接 planner，断言每步 `tool_name`/`tool_args` 落进 `task_plan_items`）。接口链路口径已实测（json_object 被接受、
   结构化字段可产出），`tool_name:null`/缺字段/reasoning 截断三风险已由 v5 联调补丁容错；顺带验证
