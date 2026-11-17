@@ -236,6 +236,10 @@ class TaskPlanGlobalItem(BaseModel):
     description: str
     expected_output: str
     status: str = Field(default="pending", description="pending/completed")
+    # ⚠️ FIX_ORDER v5 第1条: 让 planner 输出结构化 step。tool_name/tool_args 允许为空:
+    # 空字符串=纯LLM步骤(不调工具); 空dict=无参数。parser 默认值天然容错 LLM 未输出。
+    tool_name: str = Field(default="", description="该步骤要调用的工具名(如 rag_retrieve/algo:plot/content:generate/image:screenshot)，纯LLM步骤留空字符串")
+    tool_args: dict[str, Any] = Field(default_factory=dict, description="工具参数JSON对象，纯LLM步骤留空对象{}")
 
 
 class TaskPlanGlobalOutput(BaseModel):
@@ -271,6 +275,10 @@ async def task_plan_global_llm(raw_query: str) -> list[dict[str, Any]]:
             f"- description: 任务描述，要具体可执行\n"
             f"- expected_output: 该任务预期产出物\n"
             f"- status: pending\n"
+            f"- tool_name: 该步骤需要显式调用的工具名（如 rag_retrieve / algo:plot / content:generate /\n"
+            f"  image:screenshot / web:search），步骤本身不需要调用工具时输出空字符串\"\"；\n"
+            f"  判定规则——描述里有明确工具诉求(检索/绘图/生成文件/截图)才填，纯LLM思考类步骤一律留空\n"
+            f"- tool_args: 对应工具的参数JSON对象，无工具或无需参数时输出空对象{{}}\n"
             f"- 规划规则：任务要有先后依赖顺序；不要合并任务；每一项产出物对应一个任务\n"
             f"schema {TaskPlanGlobalOutput.model_json_schema()}"
         )

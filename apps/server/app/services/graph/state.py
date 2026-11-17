@@ -272,6 +272,9 @@ class TaskPlanItemModel(BaseModel):
     is_dynamic: bool = False
     tool_name: str = ""
     tool_args: dict[str, Any] = Field(default_factory=dict)
+    # ⚠️ FIX_ORDER v5 第3条: 显式补救标记替代中文子串启发式("解决任务"/"修复任务" in description)。
+    # 副作用修复: 任何描述里恰好含「修复任务」的真实计划步骤不再被误判为补救步骤。
+    is_remedy: bool = False
     # ⚠️ 评审状态机决策: 补救步骤必须有可验证产出才能改变原任务状态。
     # remedy_for: 补救步骤指向的原任务 step_index
     # skipped: 补救步骤产出有效时, 原任务从 blocked 转 skipped(有可用替代物), 记录原因
@@ -313,6 +316,7 @@ def validate_task_plan_items(items: list[dict[str, Any]]) -> list[dict[str, Any]
                 "blocked_reason": str(item.get("blocked_reason", ""))[:2000],
                 "retry_count": max(item.get("retry_count", 0), 0),
                 "is_dynamic": bool(item.get("is_dynamic", False)),
+                "is_remedy": bool(item.get("is_remedy", False)),
                 "tool_name": str(item.get("tool_name", "")),
                 "tool_args": item.get("tool_args", {}) if isinstance(item.get("tool_args", {}), dict) else {},
                 "remedy_for": item.get("remedy_for") if isinstance(item.get("remedy_for"), int) else None,

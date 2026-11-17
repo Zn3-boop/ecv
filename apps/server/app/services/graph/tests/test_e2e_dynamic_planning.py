@@ -131,6 +131,23 @@ def _make_global_plan_rag_web_parallel() -> list[dict]:
         {"step_index": 3, "description": "合并RAG与web检索结果，对比信息差异", "expected_output": "差异对比文本", "status": "pending", "depends_on": [1,2]},
         {"step_index": 4, "description": "生成对比摘要文档", "expected_output": "摘要文档", "status": "pending", "depends_on": [3]},
     ]
+# ⚠️ FIX_ORDER v5 第1条: 结构化 mock 计划(每步带 tool_name + tool_args)。
+# 与 _make_global_plan_qinghai() 不同: 后者无 tool_name 字段(测关键词兜底分支),
+# 本工厂测「显式 tool_name 优先于关键词推断」(nodes.py 1472-1478行显式分支的可达性)。
+# 注意禁止给现有 mock 计划函数补 tool_name —— 否则 TestTextStepNotRoutedToPlot 会丢失关键词兜底覆盖。
+def _make_global_plan_qinghai_structured() -> list[dict]:
+    return [
+        {"step_index": 1, "description": "RAG检索知识库：青海高原智慧农牧平台预算数据", "expected_output": "预算数据检索结果", "status": "pending",
+         "tool_name": "rag_retrieve", "tool_args": {"query": "青海高原智慧农牧平台预算", "top_k": 5}},
+        # 描述含「绘制饼图」(关键词兜底会指向 algo:plot)，但显式 tool_name=rag_retrieve → 显式必须优先
+        {"step_index": 2, "description": "绘制预算占比饼图并附说明", "expected_output": "预算占比饼图说明", "status": "pending",
+         "tool_name": "rag_retrieve", "tool_args": {"query": "预算占比数据", "top_k": 3}},
+        # 无 tool_name：纯文本整合步骤(描述含「图表」但不含图表类型词) → 关键词兜底不应路由到任何工具
+        {"step_index": 3, "description": "整合检索文本与图表，撰写项目简报正文", "expected_output": "项目简报正文", "status": "pending"},
+        # 显式 content:generate + tool_args
+        {"step_index": 4, "description": "生成HTML简报文档", "expected_output": "HTML简报文档", "status": "pending",
+         "tool_name": "content:generate", "tool_args": {"task": "生成HTML项目简报", "content_type": "html"}},
+    ]
 def _make_sub_plan(description: str) -> dict:
     return {
         "target": description,
@@ -218,6 +235,18 @@ def patch_llm_plan_rag_web_parallel():
     with patch("app.services.llm.client.task_plan_global_llm", new=AsyncMock(return_value=parallel_plan)) as m1, \
          patch("app.services.llm.client.task_plan_sub_plan_llm", new=AsyncMock(side_effect=lambda task, hist: _make_sub_plan(task.get("description", "")))) as m2, \
          patch("app.services.llm.client.task_execute_llm", new=AsyncMock(return_value="D" * 200)) as m3:
+        yield (m1, m2, m3)
+# ⚠️ FIX_ORDER v5 第1条: 结构化 mock 计划 fixture(每步带 tool_name + tool_args)。
+# 用于 TestExplicitToolNameRouting: 验证显式 tool_name 优先于关键词推断, 以及关键词兜底仍工作。
+@pytest.fixture
+def patch_llm_plan_structured():
+    if not USE_MOCK:
+        yield (None, None, None)
+        return
+    structured_plan = _make_global_plan_qinghai_structured()
+    with patch("app.services.llm.client.task_plan_global_llm", new=AsyncMock(return_value=structured_plan)) as m1, \
+         patch("app.services.llm.client.task_plan_sub_plan_llm", new=AsyncMock(side_effect=lambda task, hist: _make_sub_plan(task.get("description", "")))) as m2, \
+         patch("app.services.llm.client.task_execute_llm", new=AsyncMock(return_value="E" * 200)) as m3:
         yield (m1, m2, m3)
 @pytest.fixture
 def patch_llm_plan_exception():
@@ -1142,4 +1171,295 @@ class TestNoFakeScreenshotRemedy:
             f"截图失败不应产生content:generate假补救步骤, 实际: "
             f"{[(it.get('step_index'), it.get('description', '')) for it in fake_remedies]}; "
             f"全部步骤: {[(it.get('step_index'), it.get('status'), it.get('tool_name', '')) for it in items]}"
+        )
+# ============================================================
+# 追加片段：TestExplicitToolNameRouting （FIX_ORDER v5 第1条验收）
+# 第1条背景：nodes.py 1472-1478 行「优先读显式 tool_name」分支是死代码——所有 mock 计划
+#   （_make_global_plan_qinghai() 等）里根本没有 tool_name 字段 → explicit_tool_name 恒为空
+#   → 永远走 else 的关键词兜底。真实 LLM 模式是否产出 tool_name 完全未知。
+# 修复：① LLM schema(client.py TaskPlanGlobalItem)加 tool_name/tool_args 字段(默认空, parser容错)；
+#       ② nodes.py 两处 items 构造透传 tool_name/tool_args（此前被丢弃 → 显式分支永远读不到）。
+# 本测试类用结构化 mock 计划验证「显式 tool_name 优先于关键词推断」+「无 tool_name 时关键词兜底仍工作」。
+# 禁止：给现有 mock 计划函数补 tool_name（会破坏 TestTextStepNotRoutedToPlot 的关键词兜底覆盖）。
+# ============================================================
+class TestExplicitToolNameRouting:
+    def test_explicit_tool_name_takes_priority(self, patch_llm_plan_structured, patch_tool_execute_ok, patch_rag_ok):
+        """描述含「绘制饼图」(关键词兜底→algo:plot) 但显式 tool_name=rag_retrieve → 显式优先"""
+        import asyncio as _asyncio
+        from app.services.graph.graph import build_agent_graph, build_invoke_config
+        from app.services.graph.state import init_state
+
+        async def _run():
+            graph = build_agent_graph(interrupt_before_approval=False)
+            state = init_state(RAW_QUERY_QINGHAI, session_id="test_explicit_route", user_id="test_user")
+            config = build_invoke_config(
+                user_id="test_user",
+                session_id=state["session_id"],
+                trace_id=state["trace_id"],
+                recursion_limit=100,
+            )
+            return await graph.ainvoke(state, config=config)
+
+        result = _asyncio.run(_run())
+        items = result.get("task_plan_items", [])
+        snapshot = [
+            (it.get("step_index"), it.get("status"), it.get("tool_name", ""), it.get("description", ""))
+            for it in items
+        ]
+        assert len(items) > 0, f"任务计划项为空，图未执行: {snapshot}"
+        # 步骤2：描述「绘制预算占比饼图并附说明」→ 关键词兜底(绘制+饼图)本会指向 algo:plot，
+        # 但 mock 计划显式声明 tool_name="rag_retrieve" → 显式必须优先
+        step2 = next((it for it in items if it.get("step_index") == 2), None)
+        assert step2 is not None, f"应找到步骤2: {snapshot}"
+        assert step2.get("tool_name", "") == "rag_retrieve", (
+            f"显式 tool_name=rag_retrieve 应优先于关键词(描述含绘制饼图→algo:plot), "
+            f"实际 tool_name={step2.get('tool_name', '')!r}; 全部步骤: "
+            f"{[(it.get('step_index'), it.get('tool_name', '')) for it in items]}"
+        )
+        # 步骤4：显式 content:generate 直接命中，不依赖关键词（描述「生成HTML简报文档」也会命中，
+        # 但 tool_args 必须来自显式声明而非关键词推断的词表）
+        step4 = next((it for it in items if it.get("step_index") == 4), None)
+        assert step4 is not None, f"应找到步骤4: {snapshot}"
+        assert step4.get("tool_name", "") == "content:generate", (
+            f"显式 content:generate 应直接命中, 实际 tool_name={step4.get('tool_name', '')!r}"
+        )
+        assert step4.get("tool_args") == {"task": "生成HTML项目简报", "content_type": "html"}, (
+            f"显式 tool_args 应完整传递, 实际: {step4.get('tool_args')!r}"
+        )
+
+    def test_explicit_tool_name_empty_falls_back_to_keywords(self, patch_llm_plan_structured, patch_tool_execute_ok, patch_rag_ok):
+        """无 tool_name 的步骤走关键词兜底（降级路径必须保留）；步骤3「整合…图表…撰写」不得被误路由到 algo:plot"""
+        import asyncio as _asyncio
+        from app.services.graph.graph import build_agent_graph, build_invoke_config
+        from app.services.graph.state import init_state
+
+        async def _run():
+            graph = build_agent_graph(interrupt_before_approval=False)
+            state = init_state(RAW_QUERY_QINGHAI, session_id="test_fallback_route", user_id="test_user")
+            config = build_invoke_config(
+                user_id="test_user",
+                session_id=state["session_id"],
+                trace_id=state["trace_id"],
+                recursion_limit=100,
+            )
+            return await graph.ainvoke(state, config=config)
+
+        result = _asyncio.run(_run())
+        items = result.get("task_plan_items", [])
+        snapshot = [
+            (it.get("step_index"), it.get("status"), it.get("tool_name", ""), it.get("description", ""))
+            for it in items
+        ]
+        assert len(items) > 0, f"任务计划项为空，图未执行: {snapshot}"
+        # 步骤3：无 tool_name 字段 → 关键词兜底。描述含「图表」但不含图表类型词(饼图/柱状图等)，
+        # need_plot 是「动词+图表类型」组合匹配 → 不应被误路由到 algo:plot
+        step3 = next((it for it in items if it.get("step_index") == 3), None)
+        assert step3 is not None, f"应找到步骤3(无tool_name走关键词兜底): {snapshot}"
+        assert step3.get("tool_name", "") == "", (
+            f"无显式 tool_name 的纯文本步骤不应被关键词误路由, 实际 tool_name={step3.get('tool_name', '')!r}; "
+            f"全部步骤: {[(it.get('step_index'), it.get('tool_name', '')) for it in items]}"
+        )
+# ============================================================
+# 追加片段：TestPickRemedyToolContentArgs （FIX_ORDER v5 第2条验收）
+# 第2条背景：_pick_remedy_tool 对 content:* 返回 (original_tool, {}) —— 空 dict。
+#   补救步骤拿 {} 去调 content:generate，没有 task、没有 content_type，要么生成垃圾要么直接失败。
+# 修复：签名加 original_args / task_description（带默认值向后兼容），content:* 分支透传原始 args
+#   并补 task 描述；两处调用点（not is_ok / is_degraded）把当前失败的 tool_args + description 传进去。
+# ============================================================
+class TestPickRemedyToolContentArgs:
+    def test_pick_remedy_tool_content_preserves_args(self):
+        """content:* 补救必须透传原始 args 并补 task 描述，不再返回空 {}"""
+        from app.services.graph.nodes import _pick_remedy_tool
+
+        # 核心场景：原始 args 非空 → 补救 args 保留原字段，且 task 优先取 task_description
+        spec = _pick_remedy_tool(
+            "content:generate",
+            {"task": "写报告", "content_type": "word"},
+            "生成青海农牧平台季度报告",
+        )
+        assert spec is not None, "content:generate 应有补救"
+        tool, args = spec
+        assert tool == "content:generate", f"补救工具应为 content:generate, 实际: {tool}"
+        assert isinstance(args, dict) and len(args) > 0, (
+            f"content:* 补救 args 不应为空 dict, 实际: {args!r}"
+        )
+        assert args.get("content_type") == "word", (
+            f"原始字段 content_type 应保留, 实际: {args!r}"
+        )
+        assert args.get("task") == "生成青海农牧平台季度报告", (
+            f"task 应优先取 task_description, 实际: {args!r}"
+        )
+
+        # 未传 task_description 时 → task 保留原始 args 里的值
+        spec2 = _pick_remedy_tool("content:generate", {"task": "写报告", "content_type": "word"})
+        assert spec2 is not None, "单传 original_args 也应有补救"
+        assert spec2[1].get("task") == "写报告", (
+            f"无 task_description 时应保留 original_args.task, 实际: {spec2[1]!r}"
+        )
+
+        # 完全无参调用（向后兼容）→ 返回非空 dict（task 为空字符串）
+        spec3 = _pick_remedy_tool("content:generate")
+        assert spec3 is not None and isinstance(spec3[1], dict), (
+            f"单参调用 content 应返回 (tool, dict), 实际: {spec3!r}"
+        )
+
+        # 纯 LLM 步骤失败（无工具上下文）→ 保守 None 不变（不被新签名破坏）
+        assert _pick_remedy_tool("") is None, "空工具名应返回 None"
+        # image:screenshot / browser:* → None 不变
+        assert _pick_remedy_tool("image:screenshot") is None, "image:screenshot 仍应无补救"
+        assert _pick_remedy_tool("browser:search") is None, "browser:* 仍应无补救"
+        # algo:* 仍映射 content:generate 文字说明
+        algo_spec = _pick_remedy_tool("algo:plot", {"chart_type": "pie"}, "绘制预算饼图")
+        assert algo_spec is not None and algo_spec[0] == "content:generate", (
+            f"algo:* 仍应映射 content:generate, 实际: {algo_spec!r}"
+        )
+# ============================================================
+# 追加片段：TestRemedyFieldReplacesHeuristic （FIX_ORDER v5 第3条验收）
+# 第3条背景：is_self_remedy/remedy_count 用中文子串("解决任务"/"修复任务" in description)判断，
+#   是脆弱启发式——描述里恰好含「修复任务」的真实计划步骤会被误判为补救步骤，永远拿不到补救。
+# 修复：TaskPlanItemModel 增加 is_remedy: bool = False；补救追加点置 is_remedy=True；
+#   判断改为读字段，删除所有中文子串判断。
+# 本测试：直测 task_plan_collect_node——描述含「修复任务」的真实步骤(is_remedy=False)
+#   失败后必须仍能获得补救步骤（不被误判为自补救）。
+# ============================================================
+class TestRemedyFieldReplacesHeuristic:
+    @pytest.mark.asyncio
+    async def test_remedy_field_replaces_heuristic(self):
+        """描述含「修复任务」的真实步骤(is_remedy=False)失败后仍能获得补救，不被中文子串误判为自补救"""
+        from app.services.graph.nodes import task_plan_collect_node
+        from app.services.graph.state import init_state
+
+        state = init_state(RAW_QUERY_QINGHAI, session_id="test_remedy_field", user_id="test_user")
+        # 描述含「修复任务」但 is_remedy=False（真实计划步骤，不是补救步骤）
+        state["task_plan_items"] = [
+            {
+                "step_index": 1,
+                "description": "修复任务执行器配置并生成审计报告",
+                "status": "pending",
+                "depends_on": [],
+                "priority": "P0",
+                "deliverable": "审计报告",
+                "expected_output": "审计报告",
+                "retry_count": 0,
+                "is_remedy": False,
+            },
+        ]
+        state["task_plan_current_idx"] = 1
+        state["task_plan_results"] = []
+        state["tool_result"] = {"ok": False, "error": "content:generate 生成失败"}
+        state["tool_name"] = "content:generate"
+        result = await task_plan_collect_node(state)
+        items = result.get("task_plan_items", [])
+        # 旧启发式: "修复任务" in description → is_self_remedy=True → 不追加补救。
+        # 新字段: is_remedy=False → is_self_remedy=False → 必须追加补救步骤。
+        remedies = [x for x in items if x.get("is_remedy", False)]
+        assert len(remedies) >= 1, (
+            f"描述含「修复任务」但 is_remedy=False 的真实步骤失败后应获得补救, "
+            f"实际补救数={len(remedies)}; 全部步骤: "
+            f"{[(x.get('step_index'), x.get('description', ''), x.get('is_remedy', False)) for x in items]}"
+        )
+        remedy_step = remedies[0]
+        assert remedy_step.get("remedy_for") == 1, (
+            f"补救步骤应指向原任务1, 实际 remedy_for={remedy_step.get('remedy_for')}"
+        )
+        # 原任务保持 blocked（执行失败，等补救产出后由后续状态机处理）
+        step1 = next((x for x in items if x.get("step_index") == 1), None)
+        assert step1 is not None and step1.get("status") == "blocked", (
+            f"原任务失败后应保持 blocked, 实际: {step1}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_remedy_step_failure_does_not_cascade_new_logic(self):
+        """补救步骤自身(is_remedy=True)失败后不再追加新补救（防「补救的补救」级联，读字段版本）"""
+        from app.services.graph.nodes import task_plan_collect_node
+        from app.services.graph.state import init_state
+
+        state = init_state(RAW_QUERY_QINGHAI, session_id="test_remedy_cascade", user_id="test_user")
+        # is_remedy=True 的补救步骤自身失败
+        state["task_plan_items"] = [
+            {
+                "step_index": 1,
+                "description": "补救任务(对任务3的补救)",
+                "status": "pending",
+                "depends_on": [],
+                "priority": "P0",
+                "deliverable": "补救产出",
+                "expected_output": "补救产出",
+                "retry_count": 0,
+                "is_dynamic": True,
+                "is_remedy": True,
+                "remedy_for": 3,
+            },
+        ]
+        state["task_plan_current_idx"] = 1
+        state["task_plan_results"] = []
+        state["tool_result"] = {"ok": False, "error": "补救工具也失败"}
+        state["tool_name"] = "content:generate"
+        result = await task_plan_collect_node(state)
+        items = result.get("task_plan_items", [])
+        # 补救步骤自身失败 → is_self_remedy=True → 不得追加新的补救步骤
+        new_remedies = [x for x in items if x.get("is_remedy", False) and x.get("remedy_for") != 3]
+        assert len(new_remedies) == 0, (
+            f"补救步骤自身失败不应再追加新补救, 实际新增: "
+            f"{[(x.get('step_index'), x.get('description', '')) for x in new_remedies]}; "
+            f"全部步骤: {[(x.get('step_index'), x.get('description', ''), x.get('is_remedy', False)) for x in items]}"
+        )
+# ============================================================
+# 追加片段：TestRouteBlockedPostValidate （FIX_ORDER v5 第4条验收）
+# 第4条背景：route_after_task_plan 的 completed 分支有
+#   `if state.get("last_error"): return "post_validate_gate"`，但 blocked/partial 分支没有——
+#   阻塞收尾的 run 直接进 memory_persist_node，跳过交付物校验(post_validate_gate)。
+# 修复：blocked/partial 分支在 tool_name 为空后增加同样的 last_error 判断。
+# ============================================================
+class TestRouteBlockedPostValidate:
+    def test_blocked_with_last_error_routes_to_post_validate(self):
+        """plan_status=blocked + last_error → 路由到 post_validate_gate（与 completed 分支对齐）"""
+        from app.services.graph.nodes import route_after_task_plan
+        from app.services.graph.state import init_state
+
+        state = init_state(RAW_QUERY_QINGHAI, session_id="test_blocked_gate", user_id="test_user")
+        state["task_plan_status"] = "blocked"
+        state["tool_name"] = ""
+        state["last_error"] = "任务3执行重试耗尽: algo:plot timeout"
+        assert route_after_task_plan(state) == "post_validate_gate", (
+            f"blocked+last_error 应走 post_validate_gate, 实际: {route_after_task_plan(state)}"
+        )
+
+    def test_blocked_without_last_error_goes_memory_persist(self):
+        """plan_status=blocked 且无 last_error → 仍然直进 memory_persist_node（原行为不回归）"""
+        from app.services.graph.nodes import route_after_task_plan
+        from app.services.graph.state import init_state
+
+        state = init_state(RAW_QUERY_QINGHAI, session_id="test_blocked_gate2", user_id="test_user")
+        state["task_plan_status"] = "blocked"
+        state["tool_name"] = ""
+        state["last_error"] = ""
+        assert route_after_task_plan(state) == "memory_persist_node", (
+            f"blocked 无 last_error 仍应进 memory_persist_node, 实际: {route_after_task_plan(state)}"
+        )
+
+    def test_partial_with_last_error_routes_to_post_validate(self):
+        """plan_status=partial + last_error → 同样路由到 post_validate_gate"""
+        from app.services.graph.nodes import route_after_task_plan
+        from app.services.graph.state import init_state
+
+        state = init_state(RAW_QUERY_QINGHAI, session_id="test_partial_gate", user_id="test_user")
+        state["task_plan_status"] = "partial"
+        state["tool_name"] = ""
+        state["last_error"] = "部分任务失败: content:generate 无产出"
+        assert route_after_task_plan(state) == "post_validate_gate", (
+            f"partial+last_error 应走 post_validate_gate, 实际: {route_after_task_plan(state)}"
+        )
+
+    def test_blocked_with_tool_name_still_collects_first(self):
+        """blocked 但存在未收集工具结果(tool_name 非空) → 仍先走 collect（优先级不变）"""
+        from app.services.graph.nodes import route_after_task_plan
+        from app.services.graph.state import init_state
+
+        state = init_state(RAW_QUERY_QINGHAI, session_id="test_blocked_collect", user_id="test_user")
+        state["task_plan_status"] = "blocked"
+        state["tool_name"] = "algo:plot"
+        state["last_error"] = "任务3失败"
+        assert route_after_task_plan(state) == "task_plan_collect_node", (
+            f"blocked+tool_name 应优先走 task_plan_collect_node, 实际: {route_after_task_plan(state)}"
         )

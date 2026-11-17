@@ -41,11 +41,19 @@ def _get_traced_execution():
 # 截图失败生成一篇"截图失败，无法提供图片"的文档 → 用字数冒充内容, 是假补救;
 # 补救步骤没有等价替代物时返回 None, 不追加补救, 原任务保持 blocked(blocked_reason 保留原始原因)。
 # 映射表参考 docs/task_plan_state_machine.md 四、补救工具必须语义等价。
-def _pick_remedy_tool(original_tool: str) -> tuple[str, dict] | None:
+def _pick_remedy_tool(
+    original_tool: str,
+    original_args: dict | None = None,
+    task_description: str = "",
+) -> tuple[str, dict] | None:
     """根据失败的原工具选择语义等价的补救工具。
 
     返回 (remedy_tool_name, remedy_tool_args)；无等价补救时返回 None
     （不追加任何补救步骤，原任务保持 blocked）。
+
+    ⚠️ FIX_ORDER v5 第2条: 新增 original_args / task_description 参数(带默认值, 向后兼容单参调用),
+    由调用点把当前失败任务的原 tool_args 和 description 透传进来,
+    保证 content:* 补救步骤拿到真实参数(task/content_type 等)，不再返回空 {} 生成垃圾内容。
     """
     if not original_tool:
         # 纯 LLM 步骤失败但没有工具上下文：保守返回 None，由重试路径处理，不伪造补救
@@ -54,8 +62,11 @@ def _pick_remedy_tool(original_tool: str) -> tuple[str, dict] | None:
         # 截图/浏览器操作失败无法用文字文档替代（截图是图像交付物，browser 是动作交付物）
         return None
     if original_tool.startswith("content:"):
-        # 内容生成失败 → 用同族 content:generate 重试一次补救（生成任务失败，重新生成）
-        return (original_tool, {})
+        # 内容生成失败 → 用同族 content:generate 重试一次补救（生成任务失败，重新生成）。
+        # 透传原始 args 且补充 task 描述（task_description 优先, 其次 original_args 已有的 task）。
+        merged_args = dict(original_args or {})
+        merged_args["task"] = task_description or merged_args.get("task", "")
+        return (original_tool, merged_args)
     if original_tool.startswith("algo:"):
         # 算法/绘图失败 → 用 content:generate 生成文字版数据说明替代（图→文字说明，可接受）
         return ("content:generate", {"task": "将图表数据转为文字版数据说明", "content_type": "text"})
@@ -1277,6 +1288,9 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                     "deliverable": step.get("deliverable", ""),
                     "status": "pending",
                     "retry_count": 0,
+                    # ⚠️ FIX_ORDER v5 第1条: 透传结构化 tool_name/tool_args, 否则显式分支读不到
+                    "tool_name": str(step.get("tool_name", "") or ""),
+                    "tool_args": step.get("tool_args", {}) if isinstance(step.get("tool_args", {}), dict) else {},
                 })
             items = validate_task_plan_items(items)
             md = _render_task_plan_md(items)
@@ -1320,6 +1334,10 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                         "expected_output": gi.get("expected_output", ""),
                         "status": "pending",
                         "retry_count": 0,
+                        # ⚠️ FIX_ORDER v5 第1条: 透传 LLM 结构化输出的 tool_name/tool_args。
+                        # 之前在此被丢弃 → nodes.py 1472行 explicit_tool_name 永远是死代码。
+                        "tool_name": str(gi.get("tool_name", "") or ""),
+                        "tool_args": gi.get("tool_args", {}) if isinstance(gi.get("tool_args", {}), dict) else {},
                     })
                 items = validate_task_plan_items(items)
                 md = _render_task_plan_md(items)
@@ -1649,9 +1667,13 @@ async def task_plan_collect_node(state: AgentState) -> dict[str, Any]:
                     # 实测 mock 计划仅7步, 级联出任务9/10 后 blocked 无出口, 图自环到递归上限。
                     # ⚠️ FIX_ORDER v2 第3条: 补救工具必须语义等价。截图/browser失败无文字等价替代,
                     # _pick_remedy_tool 返回 None → 不追加补救, 原任务保持 blocked(blocked_reason 保留原始原因)。
-                    remedy_spec = _pick_remedy_tool(tool_name)
-                    is_self_remedy = "解决任务" in str(it.get("description", "")) or "修复任务" in str(it.get("description", ""))
-                    remedy_count = sum(1 for x in items if "解决任务" in x.get("description", "") or "修复任务" in x.get("description", ""))
+                    # ⚠️ FIX_ORDER v5 第2条: 透传当前失败任务的 tool_args + description,
+                    # 使 content:* 补救步骤拿到真实参数(不再生成垃圾内容)。
+                    remedy_spec = _pick_remedy_tool(tool_name, it.get("tool_args", {}), it.get("description", ""))
+                    # ⚠️ FIX_ORDER v5 第3条: 显式 is_remedy 字段替代中文子串启发式("解决任务"/"修复任务" in description)。
+                    # 副作用修复: 描述里恰好含「修复任务」的真实计划步骤不再被误判为补救步骤、永远拿不到补救。
+                    is_self_remedy = bool(it.get("is_remedy", False))
+                    remedy_count = sum(1 for x in items if x.get("is_remedy", False))
                     if not is_self_remedy and remedy_count < MAX_REMEDY_STEPS and remedy_spec is not None:
                         new_idx = max(x["step_index"] for x in items) + 1 if items else 0
                         remedy_tool_name, remedy_tool_args = remedy_spec
@@ -1665,6 +1687,7 @@ async def task_plan_collect_node(state: AgentState) -> dict[str, Any]:
                             "deliverable": f"修复任务{current_idx}",
                             "status": "pending",
                             "is_dynamic": True,
+                            "is_remedy": True,
                             "tool_name": remedy_tool_name,
                             "tool_args": remedy_tool_args,
                             "remedy_for": current_idx,
@@ -1684,9 +1707,11 @@ async def task_plan_collect_node(state: AgentState) -> dict[str, Any]:
                     logger.warning(f"Task-Planner: 任务{current_idx}工具降级阻塞: {degradation_type}")
                     # ⚠️ 防"补救的补救"级联(FIX_ORDER v2 第1条): 降级场景补救步骤自身再失败时同样不级联。
                     # ⚠️ FIX_ORDER v2 第3条: 降级补救同样要求语义等价, 截图/browser降级无等价补救时不追加。
-                    remedy_spec = _pick_remedy_tool(tool_name)
-                    is_self_remedy = "解决任务" in str(it.get("description", "")) or "修复任务" in str(it.get("description", ""))
-                    remedy_count = sum(1 for x in items if "解决任务" in x.get("description", "") or "修复任务" in x.get("description", ""))
+                    # ⚠️ FIX_ORDER v5 第2条: 降级路径同样透传 tool_args + description。
+                    remedy_spec = _pick_remedy_tool(tool_name, it.get("tool_args", {}), it.get("description", ""))
+                    # ⚠️ FIX_ORDER v5 第3条: 降级路径同样用显式 is_remedy 字段判断（替代中文子串启发式）。
+                    is_self_remedy = bool(it.get("is_remedy", False))
+                    remedy_count = sum(1 for x in items if x.get("is_remedy", False))
                     if not is_self_remedy and remedy_count < MAX_REMEDY_STEPS and remedy_spec is not None:
                         new_idx = max(x["step_index"] for x in items) + 1 if items else 0
                         remedy_tool_name, remedy_tool_args = remedy_spec
@@ -1700,6 +1725,7 @@ async def task_plan_collect_node(state: AgentState) -> dict[str, Any]:
                             "deliverable": f"解除任务{current_idx}降级({degradation_type})",
                             "status": "pending",
                             "is_dynamic": True,
+                            "is_remedy": True,
                             "tool_name": remedy_tool_name,
                             "tool_args": remedy_tool_args,
                             "remedy_for": current_idx,
@@ -1894,6 +1920,11 @@ def route_after_task_plan(state: AgentState) -> str:
         # 未收集的工具结果时才有必要走 collect, 否则直接进入记忆持久化收尾。
         if tool_name:
             return "task_plan_collect_node"
+        # ⚠️ FIX_ORDER v5 第4条: blocked/partial 收尾与 completed 分支对齐——
+        # 存在 last_error 时先走 post_validate_gate 做交付物校验, 而不是直接进 memory_persist_node。
+        # 此前阻塞收尾的 run 跳过校验, 交付物真伪无人管。
+        if state.get("last_error"):
+            return "post_validate_gate"
         return "memory_persist_node"
     return "memory_persist_node"
 
