@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any
 
 from app.services.hooks.types import HookEvent
@@ -426,6 +427,19 @@ async def clarification_with_hooks(state: AgentState) -> dict[str, Any]:
                 payload = _clarification_payload(clarification)
                 payload["standalone_query"] = state.get("raw_query", "")
                 return payload
+
+            # 路由层已因低置信度把请求送入澄清节点（route_after_llm: conf < 阈值 → clarification_node），
+            # 但规则澄清器未命中任何"必须反问"场景。此时若直接返回 needs_clarification=False，
+            # 请求会被图静默丢弃（不澄清、不执行、无错误提示）。
+            # → 降级到原始 clarification_node 做无条件澄清，保证低置信度请求必有反馈。
+            #   仅当 state 显式携带低 route_confidence 时降级，不影响直接单测该节点（无该字段）的场景。
+            route_conf = state.get("route_confidence")
+            if isinstance(route_conf, (int, float)) and route_conf < float(
+                os.getenv("ROUTE_CONFIDENCE_THRESHOLD", "0.7")
+            ):
+                logger.info("澄清路由低置信度(route_confidence=%.2f)但规则澄清器未命中场景, 降级无条件澄清", route_conf)
+                from app.services.graph.nodes import clarification_node
+                return await clarification_node(state)
 
             return {"needs_clarification": False}
 

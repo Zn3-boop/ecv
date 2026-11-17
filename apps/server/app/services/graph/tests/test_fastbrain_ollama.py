@@ -130,16 +130,25 @@ class TestFastSlowBrainRouting:
     def test_route_after_fast_brain_reject_to_error(self):
         """快脑reject → 路由到 error_fallback_node, 不会跳到END"""
         from app.services.graph.graph import route_after_fast_brain
-        state = {"need_slow_brain": False, "fast_brain_decision": "reject"}
+        # ⚠️ 必须用 fast_brain_mode（与 fast_brain_node 写入字段一致）；fast_brain_decision 仅作兼容保留
+        state = {"need_slow_brain": False, "fast_brain_mode": "reject"}
         target = route_after_fast_brain(state)
         assert target == "error_fallback_node"
 
     def test_route_after_fast_brain_accept_to_detect_intent(self):
         """快脑accept → 路由到 detect_intent, 进入慢脑完整链路"""
         from app.services.graph.graph import route_after_fast_brain
-        state = {"need_slow_brain": True}
+        state = {"need_slow_brain": True, "fast_brain_mode": "review_by_slow"}
         target = route_after_fast_brain(state)
         assert target == "detect_intent"
+
+    def test_route_after_fast_brain_fast_answer_to_end(self):
+        """快脑fast_answer → 直接返回 END, 不进入慢脑"""
+        from app.services.graph.graph import route_after_fast_brain
+        from langgraph.graph import END
+        state = {"need_slow_brain": False, "fast_brain_mode": "fast_answer"}
+        target = route_after_fast_brain(state)
+        assert target == END  # END == "__end__"
 
     def test_normal_query_always_enters_slow_brain(self):
         """任何正常查询(非空/非乱码)都会进入慢脑 — 这是生产安全底线"""

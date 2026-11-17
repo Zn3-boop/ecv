@@ -140,7 +140,7 @@ class AgentState(TypedDict, total=False):
     task_plan_items: list[dict[str, Any]]
     task_plan_current_idx: int
     task_plan_results: list[dict[str, Any]]
-    task_plan_status: Literal["planning", "executing", "blocked", "completed", ""]
+    task_plan_status: Literal["planning", "executing", "blocked", "partial", "completed", ""]
     current_sub_plan: dict[str, Any]
     history_log: list[str]
     agent_result: str
@@ -254,7 +254,7 @@ def init_state(
 class TaskPlanItemModel(BaseModel):
     step_index: int = Field(ge=0)
     description: str = Field(min_length=1, max_length=8000)
-    status: Literal["pending", "done", "completed", "blocked", "failed"] = "pending"
+    status: Literal["pending", "done", "completed", "blocked", "failed", "skipped"] = "pending"
     depends_on: list[int] = Field(default_factory=list)
     priority: Literal["P0", "P1", "P2"] = "P1"
     deliverable: str = Field(default="", max_length=8000)
@@ -264,13 +264,26 @@ class TaskPlanItemModel(BaseModel):
     blocked_reason: str = Field(default="", max_length=2000)
     deliverable_size: int | None = None
     retry_count: int = Field(default=0, ge=0)
+    # ⚠️ P0-A修复: 手动收集阶段动态追加的步骤在collect中标记 is_dynamic=True。
+    # pydantic 默认 extra="ignore" 会静默丢弃未声明字段(实测 is_dynamic survived: False),
+    # 若不声明, planner 永远读不到标记, 补救/降级步骤仍会按描述关键词误触发工具 → 环形级联。
+    # 同时提供结构化 tool_name/tool_args: planner 优先读显式工具声明, 关键词推断仅作兜底,
+    # 从根上消除"中文描述里恰好带'图表'两字就误调绘图工具"的脆弱设计。
+    is_dynamic: bool = False
+    tool_name: str = ""
+    tool_args: dict[str, Any] = Field(default_factory=dict)
+    # ⚠️ 评审状态机决策: 补救步骤必须有可验证产出才能改变原任务状态。
+    # remedy_for: 补救步骤指向的原任务 step_index
+    # skipped: 补救步骤产出有效时, 原任务从 blocked 转 skipped(有可用替代物), 记录原因
+    remedy_for: int | None = None
+    skipped_reason: str = Field(default="", max_length=2000)
 
 class TaskPlanResultModel(BaseModel):
     step_index: int
     tool_name: str = ""
     tool_result: dict[str, Any] = Field(default_factory=dict)
 
-_VALID_STATUSES = frozenset({"pending", "done", "completed", "blocked", "failed"})
+_VALID_STATUSES = frozenset({"pending", "done", "completed", "blocked", "failed", "skipped"})
 _VALID_PRIORITIES = frozenset({"P0", "P1", "P2"})
 
 def validate_task_plan_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -299,6 +312,11 @@ def validate_task_plan_items(items: list[dict[str, Any]]) -> list[dict[str, Any]
                 "action": "",
                 "blocked_reason": str(item.get("blocked_reason", ""))[:2000],
                 "retry_count": max(item.get("retry_count", 0), 0),
+                "is_dynamic": bool(item.get("is_dynamic", False)),
+                "tool_name": str(item.get("tool_name", "")),
+                "tool_args": item.get("tool_args", {}) if isinstance(item.get("tool_args", {}), dict) else {},
+                "remedy_for": item.get("remedy_for") if isinstance(item.get("remedy_for"), int) else None,
+                "skipped_reason": str(item.get("skipped_reason", ""))[:2000],
             }
             _logger.warning(
                 f"TaskPlanItem校验不通过, error={e}, raw_keys={list(item.keys())}, safe_fixed_step={safe_item['step_index']}"

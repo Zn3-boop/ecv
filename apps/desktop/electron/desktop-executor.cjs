@@ -73,8 +73,9 @@ const DesktopTools = {
       
       // 处理 URL 协议（如 baidu://, chrome://, etc.）
       if (targetUrl) {
-        // 直接打开 URL
-        spawn('cmd', ['/c', 'start', '', targetUrl], { detached: true, stdio: 'ignore', windowsHide: true })
+        // 直接打开 URL —— cmd 引号内 &|; 不作为分隔符，防命令注入
+        const safeUrl = `"${String(targetUrl).replace(/"/g, '""')}"`
+        spawn('cmd', ['/c', 'start', '', safeUrl], { detached: true, stdio: 'ignore', windowsHide: true })
         return { ok: true, type: 'url', detail: targetUrl, message: `正在打开 ${targetUrl}` }
       }
       
@@ -83,10 +84,11 @@ const DesktopTools = {
         // 有额外参数时，使用完整命令
         if (appArgs && appArgs.length > 0) {
           const fullCmd = `"${appPath}" ${appArgs.join(' ')}`
-          spawn('cmd', ['/c', 'start', '', '""', appPath, ...appArgs], { detached: true, stdio: 'ignore', windowsHide: true })
+          const quotedArgs = appArgs.map((a) => `"${String(a).replace(/"/g, '""')}"`)
+          spawn('cmd', ['/c', 'start', '', '""', appPath, ...quotedArgs], { detached: true, stdio: 'ignore', windowsHide: true })
           return { ok: true, type: 'app_with_args', detail: appPath, args: appArgs, message: `正在启动 ${appPath} ${appArgs.join(' ')}` }
         }
-        spawn('cmd', ['/c', 'start', '', appPath], { detached: true, stdio: 'ignore', windowsHide: true })
+        spawn('cmd', ['/c', 'start', '', `"${appPath.replace(/"/g, '""')}"`], { detached: true, stdio: 'ignore', windowsHide: true })
         return { ok: true, type: 'app', detail: appPath, message: `正在启动 ${appPath}` }
       }
       
@@ -105,7 +107,7 @@ const DesktopTools = {
       }
       
       // 尝试作为命令直接执行
-      spawn('cmd', ['/c', 'start', '', appPath], { detached: true, stdio: 'ignore', windowsHide: true })
+      spawn('cmd', ['/c', 'start', '', `"${appPath.replace(/"/g, '""')}"`], { detached: true, stdio: 'ignore', windowsHide: true })
       return { ok: true, type: 'command', detail: appPath }
     } catch (e) {
       return { ok: false, error: `无法启动应用: ${e.message}` }
@@ -133,7 +135,7 @@ const DesktopTools = {
     // Windows 快捷方式或可执行文件
     if (target.match(/\.(exe|lnk|bat|cmd|ps1)$/i)) {
       try {
-        spawn('cmd', ['/c', 'start', '', target], { detached: true, stdio: 'ignore', windowsHide: true })
+        spawn('cmd', ['/c', 'start', '', `"${target.replace(/"/g, '""')}"`], { detached: true, stdio: 'ignore', windowsHide: true })
         return { ok: true, type: 'app', detail: target }
       } catch (e) {
         return { ok: false, error: `无法启动应用: ${e.message}` }

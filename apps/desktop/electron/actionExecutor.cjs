@@ -467,8 +467,8 @@ class ActionExecutor {
         // 4. 降级：cmd /c start（去掉 windowsHide）
         try {
           const { spawn } = require('child_process')
-          const spawnArgs = ['/c', 'start', '', fullPath]
-          if (argList.length > 0) spawnArgs.push(...argList)
+          const spawnArgs = ['/c', 'start', '', `"${fullPath.replace(/"/g, '""')}"`]
+          if (argList.length > 0) spawnArgs.push(...argList.map((a) => `"${String(a).replace(/"/g, '""')}"`))
           const child = spawn('cmd', spawnArgs, {
             windowsHide: false,
             detached: true,
@@ -583,8 +583,8 @@ class ActionExecutor {
         // 降级：cmd /c start
         try {
           const { spawn } = require('child_process')
-          const spawnArgs = ['/c', 'start', '', target]
-          if (argList.length > 0) spawnArgs.push(...argList)
+          const spawnArgs = ['/c', 'start', '', `"${target.replace(/"/g, '""')}"`]
+          if (argList.length > 0) spawnArgs.push(...argList.map((a) => `"${String(a).replace(/"/g, '""')}"`))
           const child = spawn('cmd', spawnArgs, {
             windowsHide: false,
             detached: true,

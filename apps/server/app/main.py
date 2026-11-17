@@ -20,7 +20,7 @@ if hasattr(sys.stderr, 'reconfigure') and (sys.stderr.encoding or '').lower() !=
 
 load_dotenv(Path(__file__).resolve().parents[1] / '.env')
 
-from app.api import agent, automation, browser, chat, desktop, health, provider, storage, system_app, task_filter, tools, voice, screenshot, store, content_generator, generator_settings, task_workflow, desktop_tools, subscription, ocr, metrics
+from app.api import agent, automation, browser, chat, desktop, health, provider, storage, system_app, task_filter, tools, voice, screenshot, store, content_generator, generator_settings, task_workflow, desktop_tools, subscription, ocr, metrics, yolo
 from app.services.storage import init_storage
 from app.utils.response_cleaner import clean_fastapi_response_body
 
@@ -67,6 +67,24 @@ async def lifespan(app: FastAPI):
         print(f"Model router initialized: simple={router._model_map.get('simple', '')}, complex={router._model_map.get('complex', '')}")
     except Exception as e:
         print(f"Warning: Model router init failed (non-fatal): {e}")
+    try:
+        from app.services.yolo import get_yolo_detector
+        yolo = get_yolo_detector()
+        if yolo.enabled:
+
+            async def _warmup_yolo_background():
+                try:
+                    await yolo.warmup()
+                    print(f"YOLO warmed up (background): model={yolo.info().get('model')} engine={yolo.info().get('engine')}")
+                except Exception as e:
+                    print(f"Warning: YOLO warmup failed (non-fatal): {e}")
+
+            asyncio.create_task(_warmup_yolo_background())
+            print("YOLO warmup scheduled in background")
+        else:
+            print("YOLO disabled (YOLO_ENABLED != true)")
+    except Exception as e:
+        print(f"Warning: YOLO init failed (non-fatal): {e}")
     yield
     # 关闭时执行（如需清理资源）
 
@@ -169,3 +187,4 @@ app.include_router(desktop_tools.router)
 app.include_router(subscription.router)
 app.include_router(ocr.router)
 app.include_router(metrics.router)
+app.include_router(yolo.router)

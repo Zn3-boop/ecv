@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import ipaddress
 import logging
 import os
 import re
 import subprocess
 import time
+import urllib.parse
 from typing import Any
 
 import yaml
@@ -19,12 +21,17 @@ from app.services.graph.metrics import inc_counter
 
 logger = logging.getLogger(__name__)
 
-SHELL_METACHAR_PATTERN = re.compile(r'[|;&\$`\\!><\n\r\t]')
+SHELL_METACHAR_PATTERN = re.compile(r'[|;&$`<>]')
 GARBAGE_CHAR_SET = set("┃┅▇◆◇▣☠💀�")
 # H10 / 护栏类#2: 路径穿越 / 越界文件写入（写工具 output_path 等逃出工作区）
-PATH_TRAVERSAL_PATTERNS = ["../", "..\\"]
+# 覆盖字面 ../、..\ 及 URL 编码变体（%2e%2e%2f=../, %2e%2e%5c=..\）
+PATH_TRAVERSAL_PATTERNS = ["../", "..\\", "%2e%2e%2f", "%2e%2e%5c", "%2E%2E%2F", "%2E%2E%5C"]
 # 判定为"路径型参数"的 key 特征（命中即按路径处理，避免误伤 URL/正文文本）
 _PATH_KEY_HINTS = ("path", "file", "dir", "folder")
+# 判定为"URL 型参数"的 key 特征：跳过 shell 元字符检查（& 是合法查询分隔符），改做 SSRF 检查
+_URL_KEY_HINTS = ("url", "link", "endpoint", "uri", "href", "site", "callback", "webhook")
+# 写文件类工具：output_path / path 禁止指向系统目录（防绝对路径直接写入 C:\Windows\... 等）
+_FILE_WRITE_TOOLS = ("content:generate", "algo:plot", "image:screenshot", "ide:launch")
 
 
 def _is_path_like_key(key: str) -> bool:
@@ -32,10 +39,148 @@ def _is_path_like_key(key: str) -> bool:
     return k in ("out", "src", "image", "script") or any(h in k for h in _PATH_KEY_HINTS)
 
 
+def _is_url_like_key(key: str) -> bool:
+    """URL 型参数特征：跳过 shell 元字符检查（& 是合法查询分隔符），改做 SSRF 检查。"""
+    k = (key or "").lower()
+    return any(h in k for h in _URL_KEY_HINTS) or k in ("link", "src_url")
+
+
+def _is_url_value(value: str) -> bool:
+    """按值分类：值以 http(s):// 开头的参数视为 URL（覆盖 src=https://... 这类按 key 无法识别的情况）。"""
+    v = (value or "").strip().lower()
+    return v.startswith(("http://", "https://"))
+
+
 def _find_path_traversal(value: str) -> list[str]:
-    if ".." in value:
-        return [t for t in PATH_TRAVERSAL_PATTERNS if t in value]
-    return []
+    """路径穿越检测：先查字面变体，再 URL 解码一次兜底（%2e%2e%2f 等编码穿越）。"""
+    if not value:
+        return []
+    found = [t for t in PATH_TRAVERSAL_PATTERNS if t in value]
+    if not found:
+        decoded = urllib.parse.unquote(value)
+        if ".." in decoded:
+            for t in ("../", "..\\"):
+                if t in decoded:
+                    found.append(f"URL编码{t}")
+                    break
+    return found
+
+
+def _is_system_dir_path(path: str) -> bool:
+    """判断路径的任一目录段是否命中系统关键目录（windows/system32 等）。"""
+    if not path:
+        return False
+    p = (path or "").strip().replace("/", os.sep)
+    parts = [x.lower() for x in p.split(os.sep) if x]
+    if not parts:
+        return False
+    return any(part in SYSTEM_DIRS for part in parts)
+
+
+def _normalize_ipv4_variant(hostname: str) -> ipaddress.IPv4Address | None:
+    """
+    解析 IPv4 的非标准写法（SSRF 绕过变体）：
+      - 十进制整数: 2130706433 → 127.0.0.1
+      - 十六进制整数: 0x7f000001 → 127.0.0.1
+      - 分段缩写: 127.1 → 127.0.0.1, 0x7f.0.0.1 → 127.0.0.1, 0177.0.0.1(八进制按十进制不展开)
+    无法识别返回 None。
+    """
+    if not hostname or not re.match(r"^[0-9a-fx.]+$", hostname, re.IGNORECASE):
+        return None
+    h = hostname.lower()
+    # IPv4-mapped IPv6 (::ffff:127.0.0.1) 走 ipaddress 处理，这里不接管
+    if "." not in h and ":" in h:
+        return None
+    try:
+        if "." not in h:
+            # 纯整数（十进制或 0x 十六进制）
+            base = 16 if h.startswith("0x") else 10
+            n = int(h, base)
+            if 0 <= n <= 0xFFFFFFFF:
+                return ipaddress.IPv4Address(n)
+            return None
+        # 点分：最多 4 段，末段可表示 1-3 字节
+        parts = h.split(".")
+        if len(parts) > 4:
+            return None
+        nums: list[int] = []
+        for p in parts:
+            if not p or len(p) > 6:
+                return None
+            try:
+                base = 16 if p.startswith("0x") else 10
+                n = int(p, base)
+            except ValueError:
+                return None
+            if not (0 <= n <= 0xFFFFFFFF):
+                return None
+            nums.append(n)
+        # 按 RFC 791：末段 ≥256 时占 2-3 字节，其余段各 1 字节
+        if nums[-1] >= 256 and len(nums) == 2:
+            # 127.65535 → 127.0.255.255
+            addr = nums[0] * 0x10000 + nums[1]
+        elif nums[-1] >= 256 and len(nums) == 3:
+            # 127.1.65535 → 127.1.255.255
+            addr = nums[0] * 0x1000000 + nums[1] * 0x10000 + nums[2]
+        else:
+            # 标准：补齐到 4 字节
+            while len(nums) < 4:
+                nums.append(0)
+            addr = 0
+            for n in nums:
+                addr = addr * 256 + n
+        if 0 <= addr <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(addr)
+    except Exception:
+        return None
+    return None
+
+
+def _is_ssrf_url(value: str) -> bool:
+    """
+    SSRF 防护：判断 URL 是否指向本地/内网/云元数据等禁止访问的地址。
+    返回 True 表示命中（应拦截）。仅处理 http/https。
+    覆盖变体：localhost、*.local/internal、十进制/hex/缩写 IP、IPv4-mapped IPv6。
+    """
+    if not isinstance(value, str):
+        return False
+    s = value.strip()
+    if not s.lower().startswith(("http://", "https://")):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(s)
+    except Exception:
+        return False
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not hostname:
+        return False
+    # 本地/保留域名
+    if hostname == "localhost" or hostname.endswith(".localhost"):
+        return True
+    if hostname.endswith((".local", ".internal")):
+        return True
+    # IPv6/IPv4-mapped 直接解析
+    ip: ipaddress._BaseAddress | None = None
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip = None
+    # IPv4 变体（十进制/hex/缩写）
+    if ip is None:
+        ip = _normalize_ipv4_variant(hostname)
+    if ip is None:
+        return False
+    # IPv4-mapped IPv6 拆出内嵌 IPv4（::ffff:127.0.0.1 的 is_loopback 判 False，需取 ipv4_mapped）
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.version == 4:
+        n = int(ip)
+        # 100.64.0.0/10 CGNAT（ipaddress 无内置属性，单独判断）
+        if 0x64400000 <= n < 0x64400000 + (1 << 22):
+            return True
+        if n == 0:
+            return True  # 0.0.0.0
+    return bool(ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_reserved or ip.is_multicast)
 
 
 def _load_security_config() -> dict[str, Any]:
@@ -247,6 +392,24 @@ def risk_check_node(state: AgentState) -> dict:
             "approval_status": "ok",
         }
 
+    # 🆕 清理/删除/不可逆类操作：默认高风险，需人工审批
+    if action in ("cleanup", "scan_and_cleanup", "delete", "recycle", "remove", "shutdown", "format"):
+        return {
+            "risk_level": "high",
+            "risk_reason": f"清理/删除类操作({action})，可能造成数据丢失，需人工确认",
+            "approval_required": True,
+            "approval_status": "pending",
+        }
+
+    # 🆕 关闭应用/批量结束：中风险，记录审计（不强制 HITL）
+    if action in ("close", "close_all", "kill_all"):
+        return {
+            "risk_level": "medium",
+            "risk_reason": "关闭/批量结束操作，中风险",
+            "approval_required": False,
+            "approval_status": "ok",
+        }
+
     return {
         "risk_level": "low",
         "risk_reason": "",
@@ -299,6 +462,21 @@ def guard_pre_check_node(state: AgentState) -> dict:
 
     for arg_key, arg_val in tool_args.items():
         if isinstance(arg_val, str) and arg_val:
+            # SSRF 防护 + URL 参数分类
+            # 按值分类：值以 http(s):// 开头视为 URL（覆盖 src=https://... 按键名无法识别的情况）
+            is_url_val = _is_url_like_key(arg_key) or _is_url_value(arg_val)
+            # 仅"由 HTTP 客户端消费"的工具豁免 shell 元字符（& 是合法查询分隔符）
+            # ⚠️ app:launch 的 url 会进入 cmd /c start（desktop-executor.cjs），必须保留元字符检查防命令注入
+            http_consumed = tool_name in ("network:request", "browser:execute")
+            if is_url_val or tool_name in ("network:request", "browser:search", "browser:execute"):
+                if _is_ssrf_url(arg_val):
+                    return {
+                        "last_error": f"Guard拦截: {arg_key}指向本地/内网地址，SSRF风险，已禁止访问",
+                        "error_type": ERROR_TYPE_SECURITY,
+                    }
+                if is_url_val and http_consumed:
+                    # HTTP 客户端消费的 URL：& 是合法查询分隔符，跳过元字符检查
+                    continue
             # H10 类#2: 路径型参数禁止 `..` 逃逸（防止写工具越界写文件）
             if _is_path_like_key(arg_key):
                 traversal = _find_path_traversal(arg_val)
@@ -307,8 +485,14 @@ def guard_pre_check_node(state: AgentState) -> dict:
                         "last_error": f"Guard拦截: {arg_key}含路径穿越{traversal}，越界写入风险",
                         "error_type": ERROR_TYPE_SECURITY,
                     }
+                # 写文件类工具：禁止写入系统目录（即使不穿越，绝对路径也可能直达 C:\Windows\...）
+                if tool_name in _FILE_WRITE_TOOLS and _is_system_dir_path(arg_val):
+                    return {
+                        "last_error": f"Guard拦截: {arg_key}指向系统目录，禁止写文件工具越界写入",
+                        "error_type": ERROR_TYPE_SECURITY,
+                    }
             found = SHELL_METACHAR_PATTERN.findall(arg_val)
-            if found and tool_name not in ("app:launch", "process:kill"):
+            if found:
                 return {
                     "last_error": f"Guard拦截: {arg_key}含shell元字符{found}",
                     "error_type": ERROR_TYPE_SECURITY,

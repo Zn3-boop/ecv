@@ -33,6 +33,7 @@ def test_graph_smoke_launch_notepad():
 
 
 async def _test_graph_smoke_clarification():
+    from unittest.mock import AsyncMock, patch
     graph = build_agent_graph(interrupt_before_approval=False)
     state_in = init_state(raw_query="帮我弄一下", user_id="test_02")
     cfg = build_invoke_config(
@@ -40,7 +41,13 @@ async def _test_graph_smoke_clarification():
         session_id=state_in["session_id"],
         trace_id=state_in["trace_id"],
     )
-    res = await graph.ainvoke(state_in, config=cfg)
+    # ⚠️ 修复: 原测试完全不 mock, 断言的是真实LLM对"帮我弄一下"的判断(模型换措辞就红)。
+    # 现在 mock 掉路由决策为低置信度, 测的是 route_after_llm 低置信→clarification 的确定性逻辑。
+    with patch(
+        "app.services.graph.nodes._route_via_llm",
+        new=AsyncMock(return_value=("", {}, 0.3)),
+    ):
+        res = await graph.ainvoke(state_in, config=cfg)
     assert res["raw_query"] == "帮我弄一下"
     assert res.get("needs_clarification") is True
 

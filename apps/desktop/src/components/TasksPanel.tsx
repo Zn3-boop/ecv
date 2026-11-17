@@ -12,6 +12,28 @@ interface AgentAnalysis {
   riskWarning: string
 }
 
+interface YoloDetection {
+  class_id: number
+  class_name: string
+  confidence: number
+  bbox: [number, number, number, number]
+}
+
+interface YoloVideoResult {
+  success: boolean
+  video_size: number[]
+  total_frames: number
+  fps: number
+  duration_sec: number
+  frames_analyzed: number
+  object_summary: Record<string, number>
+  detections: YoloDetection[]
+  latency_ms: number
+  engine: string
+  model: string
+  error: string
+}
+
 interface TasksPanelProps {
   metrics: SystemMetrics | null
   suggestedCommands: ActionCommand[]
@@ -41,6 +63,18 @@ export function TasksPanel({
   const [ocrLoading, setOcrLoading] = useState(false)
   const [ocrResult, setOcrResult] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  // 🆕 YOLO 目标检测状态
+  const [yoloLoading, setYoloLoading] = useState(false)
+  const [yoloMode, setYoloMode] = useState<'image' | 'video' | null>(null)
+  const [yoloImageSrc, setYoloImageSrc] = useState<string | null>(null)
+  const [yoloImageSize, setYoloImageSize] = useState<{ w: number; h: number } | null>(null)
+  const [yoloDetections, setYoloDetections] = useState<YoloDetection[]>([])
+  const [yoloVideoResult, setYoloVideoResult] = useState<YoloVideoResult | null>(null)
+  const [yoloError, setYoloError] = useState<string | null>(null)
+  const [yoloDragOver, setYoloDragOver] = useState(false)
+  const yoloImageInputRef = useRef<HTMLInputElement>(null)
+  const yoloVideoInputRef = useRef<HTMLInputElement>(null)
+  const yoloCanvasRef = useRef<HTMLCanvasElement>(null)
   const [confirmQueue, setConfirmQueue] = useState<Array<{ id: string; message: string; onConfirm: () => void; onReject: () => void }>>([])
   
   const validCommands = useMemo(() => 
@@ -205,6 +239,130 @@ export function TasksPanel({
       setOcrLoading(false)
     }
   }, [addToast])
+
+  // 🆕 YOLO 图片检测
+  const handleYoloImage = useCallback(async (file: File) => {
+    setYoloLoading(true)
+    setYoloMode('image')
+    setYoloError(null)
+    setYoloVideoResult(null)
+    setYoloDetections([])
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const fr = new FileReader()
+        fr.onload = () => resolve(String(fr.result))
+        fr.onerror = () => reject(new Error('读取图片失败'))
+        fr.readAsDataURL(file)
+      })
+      setYoloImageSrc(dataUrl)
+      setYoloImageSize(null)
+      const res = await fetch(`${API_BASE}/yolo/detect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image_base64: dataUrl }),
+      })
+      if (!res.ok) throw new Error(`YOLO请求失败: ${res.status}`)
+      const data = await res.json()
+      if (!data.success) throw new Error(data.error || 'YOLO检测失败')
+      setYoloDetections(data.detections || [])
+      if (Array.isArray(data.image_size) && data.image_size.length === 2) {
+        setYoloImageSize({ w: data.image_size[0], h: data.image_size[1] })
+      }
+      const n = (data.detections || []).length
+      addToast?.({ type: 'success', message: n > 0 ? `YOLO检测完成：识别到 ${n} 个目标` : 'YOLO检测完成：图片中未识别到目标' })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      setYoloError(msg)
+      addToast?.({ type: 'error', message: `YOLO检测失败: ${msg}` })
+    } finally {
+      setYoloLoading(false)
+      setYoloMode(null)
+    }
+  }, [addToast])
+
+  // 🆕 YOLO 视频分析
+  const handleYoloVideo = useCallback(async (file: File) => {
+    setYoloLoading(true)
+    setYoloMode('video')
+    setYoloError(null)
+    setYoloVideoResult(null)
+    setYoloImageSrc(null)
+    setYoloDetections([])
+    setYoloImageSize(null)
+    try {
+      const formData = new FormData()
+      formData.append('file', file)
+      const res = await fetch(`${API_BASE}/yolo/detect-video`, {
+        method: 'POST',
+        body: formData,
+      })
+      if (!res.ok) throw new Error(`YOLO视频请求失败: ${res.status}`)
+      const data = await res.json()
+      if (!data.success) throw new Error(data.error || 'YOLO视频分析失败')
+      setYoloVideoResult(data)
+      const total = Object.values(data.object_summary || {}).reduce((a: number, b: number) => a + b, 0)
+      addToast?.({ type: 'success', message: total > 0 ? `视频分析完成：${data.frames_analyzed} 帧共检测到 ${total} 个目标` : `视频分析完成：分析 ${data.frames_analyzed} 帧，未检测到目标` })
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e)
+      setYoloError(msg)
+      addToast?.({ type: 'error', message: `YOLO视频分析失败: ${msg}` })
+    } finally {
+      setYoloLoading(false)
+      setYoloMode(null)
+    }
+  }, [addToast])
+
+  // 🆕 拖拽统一入口：图片或视频
+  const handleYoloFile = useCallback((file: File) => {
+    const kind = file.type.split('/')[0]
+    if (kind === 'image') {
+      void handleYoloImage(file)
+    } else if (kind === 'video') {
+      void handleYoloVideo(file)
+    } else {
+      addToast?.({ type: 'warning', message: '请拖入图片或视频文件' })
+    }
+  }, [handleYoloImage, handleYoloVideo, addToast])
+
+  // 🆕 在 canvas 上绘制图片检测框
+  useEffect(() => {
+    const canvas = yoloCanvasRef.current
+    if (!canvas || !yoloImageSrc) return
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return
+    const img = new Image()
+    img.onload = () => {
+      const MAX_W = 480
+      const scale = Math.min(1, MAX_W / img.naturalWidth)
+      canvas.width = Math.max(1, Math.round(img.naturalWidth * scale))
+      canvas.height = Math.max(1, Math.round(img.naturalHeight * scale))
+      ctx.clearRect(0, 0, canvas.width, canvas.height)
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+      const srcW = img.naturalWidth
+      const srcH = img.naturalHeight
+      const palette = ['#ef4444', '#3b82f6', '#22c55e', '#f59e0b', '#8b5cf6', '#ec4899', '#14b8a6', '#f97316']
+      yoloDetections.forEach((d, i) => {
+        const [x1, y1, x2, y2] = d.bbox
+        const sx = (x1 / srcW) * canvas.width
+        const sy = (y1 / srcH) * canvas.height
+        const sw = ((x2 - x1) / srcW) * canvas.width
+        const sh = ((y2 - y1) / srcH) * canvas.height
+        const color = palette[i % palette.length]
+        ctx.strokeStyle = color
+        ctx.lineWidth = 2
+        ctx.strokeRect(sx, sy, sw, sh)
+        const label = `${d.class_name} ${(d.confidence * 100).toFixed(0)}%`
+        ctx.font = '12px sans-serif'
+        const tw = ctx.measureText(label).width
+        const ly = sy - 18 < 0 ? 0 : sy - 18
+        ctx.fillStyle = color
+        ctx.fillRect(sx, ly, tw + 8, 18)
+        ctx.fillStyle = '#fff'
+        ctx.fillText(label, sx + 4, ly + 13)
+      })
+    }
+    img.src = yoloImageSrc
+  }, [yoloImageSrc, yoloDetections])
 
   const getResultForCommand = (id: string) => executionResults.find(r => r.id === id)
 
@@ -523,6 +681,259 @@ export function TasksPanel({
             </div>
           )}
         </div>
+      </div>
+
+{/* 🆕 YOLO 目标检测卡片 */}
+      <div style={{
+        background: '#111827',
+        border: '1px solid #1e293b',
+        borderRadius: '12px',
+        padding: '16px',
+        marginBottom: '24px',
+      }}>
+        <div style={{ display: 'flex', alignItems: 'center', marginBottom: '12px' }}>
+          <label style={{ color: '#f8fafc', fontSize: '14px', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px' }}>
+            🔍 YOLO 目标检测
+            <span style={{ color: '#64748b', fontWeight: 400, fontSize: '12px' }}>
+              图片检测 · 视频分析 · 本地 yolov8n 模型
+            </span>
+          </label>
+        </div>
+
+        {/* 拖拽区 + 按钮 */}
+        <div
+          onDragOver={(e) => { e.preventDefault(); setYoloDragOver(true) }}
+          onDragLeave={() => setYoloDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault()
+            setYoloDragOver(false)
+            const f = e.dataTransfer.files?.[0]
+            if (f) handleYoloFile(f)
+          }}
+          style={{
+            border: `2px dashed ${yoloDragOver ? '#3b82f6' : '#334155'}`,
+            borderRadius: '8px',
+            padding: '16px',
+            textAlign: 'center',
+            background: yoloDragOver ? 'rgba(59,130,246,0.08)' : 'transparent',
+            transition: 'all 0.2s',
+          }}
+        >
+          <div style={{ color: '#64748b', fontSize: '13px', marginBottom: '12px' }}>
+            {yoloLoading
+              ? (yoloMode === 'video' ? '⏳ 视频逐帧分析中（CPU 推理，请稍候）...' : '⏳ 图片检测中...')
+              : '📥 拖拽图片/视频到此处，或点击下方按钮'}
+          </div>
+          <div style={{ display: 'flex', gap: '10px', justifyContent: 'center', flexWrap: 'wrap' }}>
+            <input
+              ref={yoloImageInputRef}
+              type="file"
+              accept="image/*"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (f) void handleYoloImage(f)
+                e.target.value = ''
+              }}
+            />
+            <button
+              onClick={() => yoloImageInputRef.current?.click()}
+              disabled={yoloLoading}
+              style={{
+                background: 'transparent',
+                border: '1px solid #334155',
+                color: '#94a3b8',
+                borderRadius: '8px',
+                padding: '8px 16px',
+                fontSize: '13px',
+                cursor: yoloLoading ? 'not-allowed' : 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+              }}
+            >
+              {yoloLoading && yoloMode === 'image' ? '⏳ 检测中...' : '📷 选择图片检测'}
+            </button>
+            <input
+              ref={yoloVideoInputRef}
+              type="file"
+              accept="video/*"
+              style={{ display: 'none' }}
+              onChange={(e) => {
+                const f = e.target.files?.[0]
+                if (f) void handleYoloVideo(f)
+                e.target.value = ''
+              }}
+            />
+            <button
+              onClick={() => yoloVideoInputRef.current?.click()}
+              disabled={yoloLoading}
+              style={{
+                background: 'rgba(59,130,246,0.15)',
+                border: '1px solid rgba(59,130,246,0.4)',
+                color: '#60a5fa',
+                borderRadius: '8px',
+                padding: '8px 16px',
+                fontSize: '13px',
+                cursor: yoloLoading ? 'not-allowed' : 'pointer',
+                display: 'flex',
+                alignItems: 'center',
+                gap: '6px',
+              }}
+            >
+              {yoloLoading && yoloMode === 'video' ? '⏳ 分析中...' : '🎬 选择视频分析'}
+            </button>
+          </div>
+        </div>
+
+        {/* 错误提示 */}
+        {yoloError && (
+          <div style={{
+            marginTop: '12px',
+            background: 'rgba(239,68,68,0.08)',
+            border: '1px solid rgba(239,68,68,0.25)',
+            borderRadius: '8px',
+            padding: '10px 14px',
+            color: '#fca5a5',
+            fontSize: '13px',
+          }}>
+            ⚠️ {yoloError}
+          </div>
+        )}
+{/* 图片结果：预览 + 检测框 canvas */}
+        {yoloImageSrc && (
+          <div style={{ display: 'flex', gap: '16px', marginTop: '14px', flexWrap: 'wrap' }}>
+            <canvas
+              ref={yoloCanvasRef}
+              style={{
+                borderRadius: '8px',
+                border: '1px solid #1e293b',
+                background: '#0f172a',
+                maxWidth: '100%',
+              }}
+            />
+            <div style={{ flex: 1, minWidth: '220px' }}>
+              <div style={{ color: '#94a3b8', fontSize: '12px', marginBottom: '8px' }}>
+                {yoloImageSize ? `${yoloImageSize.w}×${yoloImageSize.h} · ` : ''}检测到 {yoloDetections.length} 个目标
+              </div>
+              {yoloDetections.length === 0 ? (
+                <div style={{ color: '#64748b', fontSize: '13px' }}>
+                  图片中未检测到目标（可尝试更换图片；当前阈值为 25% 置信度）
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {yoloDetections.map((d, i) => (
+                    <div
+                      key={i}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '8px',
+                        background: '#0f172a',
+                        border: '1px solid #1e293b',
+                        borderRadius: '6px',
+                        padding: '6px 10px',
+                        fontSize: '12px',
+                      }}
+                    >
+                      <span style={{ color: '#f8fafc', display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <span style={{
+                          width: '8px', height: '8px', borderRadius: '50%',
+                          background: ['#ef4444', '#3b82f6', '#22c55e', '#f59e0b', '#8b5cf6', '#ec4899', '#14b8a6', '#f97316'][i % 8],
+                        }} />
+                        {d.class_name}
+                      </span>
+                      <span style={{
+                        color: d.confidence > 0.7 ? '#22c55e' : d.confidence > 0.4 ? '#f59e0b' : '#ef4444',
+                        fontWeight: 600,
+                      }}>
+                        {(d.confidence * 100).toFixed(1)}%
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* 视频结果：汇总统计 */}
+        {yoloVideoResult && (
+          <div style={{ marginTop: '14px' }}>
+            <div style={{ display: 'flex', gap: '14px', flexWrap: 'wrap', marginBottom: '10px', fontSize: '12px', color: '#94a3b8' }}>
+              <span>🎞️ 视频 {yoloVideoResult.video_size?.[0] || '?'}×{yoloVideoResult.video_size?.[1] || '?'}</span>
+              <span>⏱️ 时长 {Number(yoloVideoResult.duration_sec || 0).toFixed(1)}s</span>
+              <span>📄 总帧 {yoloVideoResult.total_frames} / 分析 {yoloVideoResult.frames_analyzed} 帧</span>
+              <span>🚀 引擎 {yoloVideoResult.engine}</span>
+              <span>⚡ {yoloVideoResult.latency_ms}ms</span>
+            </div>
+
+            {Object.keys(yoloVideoResult.object_summary || {}).length === 0 ? (
+              <div style={{ color: '#64748b', fontSize: '13px' }}>
+                视频中未检测到目标（可尝试提高帧数上限或降低置信度）
+              </div>
+            ) : (
+              <div>
+                <div style={{ color: '#94a3b8', fontSize: '12px', marginBottom: '6px' }}>各类别累计出现次数：</div>
+                {(() => {
+                  const entries = Object.entries(yoloVideoResult.object_summary).sort((a, b) => b[1] - a[1])
+                  const maxCount = Math.max(1, ...entries.map(e => e[1]))
+                  return (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                      {entries.map(([name, count]) => (
+                        <div key={name} style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                          <span style={{ width: '120px', color: '#f8fafc', fontSize: '12px', flexShrink: 0 }}>{name}</span>
+                          <div style={{ flex: 1, background: '#0f172a', borderRadius: '4px', height: '12px', overflow: 'hidden' }}>
+                            <div style={{
+                              width: `${Math.min(100, (count / maxCount) * 100)}%`,
+                              background: '#3b82f6',
+                              height: '100%',
+                              transition: 'width 0.3s',
+                            }} />
+                          </div>
+                          <span style={{ width: '36px', textAlign: 'right', color: '#94a3b8', fontSize: '12px', flexShrink: 0 }}>{count}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                })()}
+              </div>
+            )}
+
+            {yoloVideoResult.detections.length > 0 && (
+              <div style={{ marginTop: '12px' }}>
+                <div style={{ color: '#94a3b8', fontSize: '12px', marginBottom: '8px' }}>各类别最高置信度代表框：</div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                  {yoloVideoResult.detections.map((d, i) => (
+                    <div
+                      key={i}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        background: '#0f172a',
+                        border: '1px solid #1e293b',
+                        borderRadius: '6px',
+                        padding: '6px 10px',
+                        fontSize: '12px',
+                      }}
+                    >
+                      <span style={{ color: '#f8fafc' }}>
+                        {d.class_name}
+                        <span style={{ color: '#475569', marginLeft: '8px', fontFamily: 'monospace', fontSize: '11px' }}>
+                          x:{d.bbox[0].toFixed(0)} y:{d.bbox[1].toFixed(0)} w:{Math.round(d.bbox[2] - d.bbox[0])} h:{Math.round(d.bbox[3] - d.bbox[1])}
+                        </span>
+                      </span>
+                      <span style={{ color: d.confidence > 0.7 ? '#22c55e' : d.confidence > 0.4 ? '#f59e0b' : '#ef4444', fontWeight: 600 }}>
+                        {(d.confidence * 100).toFixed(1)}%
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 任务列表 */}

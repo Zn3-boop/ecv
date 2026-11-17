@@ -1,4 +1,4 @@
-""" 端到端动态规划Agent综合测试
+﻿""" 端到端动态规划Agent综合测试
 覆盖：动态规划闭环、工具调用闭环、依赖阻塞&熔断、RAG+工具混合、LangFuse可观测
 用法:
     cd d:\\ecv\\apps\\server
@@ -23,7 +23,7 @@
 from __future__ import annotations
 import asyncio
 import os
-os.environ["LLM_MODE"] = "real"
+os.environ["LLM_MODE"] = "mock"  # ⚠️ 修复: 原为"real", 模块级污染 env 且与下方 nodes.LLM_MODE="mock"矛盾
 os.environ["GRAPH_ENV"] = "dev"
 import json
 import sys
@@ -40,7 +40,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 os.environ.setdefault("LLM_STRUCTURED_OUTPUT", "auto")
 os.environ.setdefault("ENABLE_EVOLVE_FEEDBACK", "true")
 os.environ.setdefault("TASK_PLAN_ENABLED", "true")
-os.environ.setdefault("GRAPH_RECURSION_LIMIT", "50")
+# 注意：不要在模块级设置 GRAPH_RECURSION_LIMIT。
+# graph.py 的 DEFAULT_RECURSION_LIMIT 在 import 时读取该变量，
+# 模块级 setdefault 会污染其他测试文件对 graph.py 的导入
+# （曾导致 test_graph.py::test_composite_thread_id 在全量运行时失败：
+#   assert recursion_limit == 15 实际 50）。
+# _build_state_and_run_graph 已显式传 recursion_limit=30，无需依赖环境变量。
 _llm_mode = os.getenv("LLM_MODE", "real")
 _graph_env = os.getenv("GRAPH_ENV", "dev")
 if _graph_env == "prod" and _llm_mode == "mock":
@@ -56,9 +61,14 @@ class Tee:
     def flush(self):
         for s in self.streams:
             s.flush()
-log_f = open(LOG_FILE, "w", encoding="utf-8")
-sys.stdout = Tee(sys.stdout, log_f)
-sys.stderr = Tee(sys.stderr, log_f)
+# ⚠️ 修复: Tee 日志仅在直接运行时安装(__main__)。
+# pytest 导入本模块时不再劫持 sys.stdout/stderr —— 历史 bug: 模块级 Tee 会把整个
+# pytest 会话的输出吸进 _test_output.log, 污染其他测试的捕获(详见用户审查P0#5)。
+_IS_MAIN = __name__ == "__main__"
+if _IS_MAIN:
+    log_f = open(LOG_FILE, "w", encoding="utf-8")
+    sys.stdout = Tee(sys.stdout, log_f)
+    sys.stderr = Tee(sys.stderr, log_f)
 # 全局Mock开关，从环境变量读取
 USE_MOCK = os.getenv("E2E_USE_MOCK", "true").lower() in ("true", "1", "yes")
 print(f"[TEST CONFIG] USE_MOCK = {USE_MOCK}")
@@ -395,8 +405,10 @@ class TestDynamicPlanning:
         graph, state, config = _build_state_and_run_graph(RAW_QUERY_QINGHAI)
         result = await graph.ainvoke(state, config=config)
         plan_status = result.get("task_plan_status", "")
-        assert plan_status in ("completed", "executing", "planning", "blocked"), \
-            f"task_plan_status应为有效值，实际: {plan_status}"
+        # ⚠️ 修复: 原断言允许 executing/planning/blocked("没跑完"也算过), 会掩盖"图被中断/未收敛"。
+        # 全工具成功 + mock计划 时, 图必须真正走到 completed。
+        assert plan_status == "completed", \
+            f"task_plan_status应为completed(图应跑完全部任务), 实际: {plan_status}"
     @pytest.mark.asyncio
     async def test_history_log_records_execution(self, patch_llm_plan, patch_tool_execute_ok, patch_rag_ok):
         graph, state, config = _build_state_and_run_graph(RAW_QUERY_QINGHAI)
@@ -464,6 +476,8 @@ class TestCircuitBreakerAndFallback:
         graph, state, config = _build_state_and_run_graph(RAW_QUERY_QINGHAI)
         result = await graph.ainvoke(state, config=config)
         items = result.get("task_plan_items", [])
+        # ⚠️ 修复: 前置断言, 防止"图没跑/计划为空"时空转通过
+        assert len(items) > 0, "绘图失败场景也应有任务计划项, 图未执行/计划生成失败"
         descriptions = [it.get("description", "") for it in items]
         has_text_fallback = any(any(x in d for x in ("文字版", "降级", "文本描述预算占比")) for d in descriptions)
         initial_plan_descriptions = [it["description"] for it in _make_global_plan_qinghai()]
@@ -472,47 +486,71 @@ class TestCircuitBreakerAndFallback:
             assert has_text_fallback, "绘图失败后应动态新增「文字版降级」步骤"
     @pytest.mark.asyncio
     async def test_plot_failure_does_not_terminate_whole_task(self, patch_llm_plan, patch_tool_execute_plot_fail, patch_rag_ok):
-        """单个子任务失败不能终止整个任务"""
+        """单个子任务失败不能终止整个任务(补救替代或部分完成, 但绝不能全盘failed)"""
         graph, state, config = _build_state_and_run_graph(RAW_QUERY_QINGHAI)
         result = await graph.ainvoke(state, config=config)
         plan_status = result.get("task_plan_status", "")
         assert plan_status != "failed", "单个子任务失败不能将task_plan_status设为failed"
         items = result.get("task_plan_items", [])
-        doc_items = [it for it in items if "简报" in it.get("description", "") or "文档" in it.get("description", "")]
-        doc_not_blocked = [it for it in doc_items if it.get("status") not in ("blocked",)]
-        assert len(doc_not_blocked) > 0 or len(doc_items) == 0, \
-            "绘图失败不应阻塞文档生成等无关任务"
+        # ⚠️ 评审P0-C加固: 必须前置断言计划真的有文档任务, 且绘图失败后日志文档任务必须真实落地。
+        assert len(items) > 0, "任务计划项为空, 图未执行"
+        gen_items = [it for it in items if "content:generate" in it.get("description", "") or "HTML简报" in it.get("description", "")]
+        assert len(gen_items) > 0, "青海计划应包含HTML简报生成任务(mock计划固定), 否则断言空转"
+        assert any(it.get("status") in ("done", "completed") for it in gen_items), (
+            "绘图失败不应阻塞HTML简报生成等独立任务, 至少一个简报生成步骤必须真正完成/done。"
+            f"实际状态: {[(it['step_index'], it.get('status')) for it in gen_items]}"
+        )
+        # 绘图失败步骤必须诚实呈现: skipped(补救替代)/blocked/failed, 绝不"假装completed"
+        plot_steps = [it for it in items if "algo:plot" in it.get("description", "") or "绘图" in it.get("description", "") or "饼图" in it.get("description", "")]
+        assert any(it.get("status") in ("skipped", "blocked", "failed") for it in plot_steps), (
+            "绘图步骤因工具失败必须呈现 补救替代(skipped)/阻塞(blocked)/失败(failed), 实际全成功说明熔断路径未触发"
+        )
     @pytest.mark.asyncio
     async def test_failed_step_records_error_reason(self, patch_llm_plan, patch_tool_execute_plot_fail, patch_rag_ok):
-        """失败步骤必须记录失败原因"""
+        """失败步骤必须记录失败原因(blocked_reason)或补救替代原因(skipped_reason)"""
         graph, state, config = _build_state_and_run_graph(RAW_QUERY_QINGHAI)
         result = await graph.ainvoke(state, config=config)
         items = result.get("task_plan_items", [])
-        failed_items = [it for it in items if it.get("status") == "failed"]
-        if failed_items:
-            for it in failed_items:
-                assert it.get("blocked_reason"), f"失败任务{it['step_index']}应记录blocked_reason"
+        # ⚠️ 修复: 原断言 `if failed_items:` 是空转断言 —— 图没跑/失败项为空时什么都不检查。
+        # 评审状态机: 绘图失败→有等价补救(content:generate)→原任务转 skipped(保留blocked_reason),
+        # 因此受影响任务集合为 skipped/blocked/failed, 必须至少有一个, 且必须记录原因。
+        assert len(items) > 0, "任务计划项为空, 图未执行"
+        affected = [it for it in items if it.get("status") in ("skipped", "blocked", "failed")]
+        assert len(affected) > 0, \
+            "绘图工具失败应至少留下一个 被补救替代(skipped)/阻塞(blocked)/失败(failed) 的任务, 失败记录路径未生效"
+        for it in affected:
+            reason = it.get("blocked_reason") or it.get("skipped_reason")
+            assert reason, f"受影响任务{it['step_index']}应记录 blocked_reason(原始失败)或 skipped_reason(补救替代)"
     @pytest.mark.asyncio
     async def test_circuit_breaker_max_retry(self, patch_llm_plan, patch_tool_execute_plot_fail, patch_rag_ok):
-        """熔断跳过的任务retry_count应>0"""
+        """失败(重试)路径上的受影响任务 retry_count 必须>0"""
         graph, state, config = _build_state_and_run_graph(RAW_QUERY_QINGHAI)
         result = await graph.ainvoke(state, config=config)
         items = result.get("task_plan_items", [])
-        for it in items:
-            if it.get("status") == "failed":
-                assert it.get("retry_count", 0) > 0, "熔断跳过的任务retry_count应>0"
+        # ⚠️ 修复: 原断言 `if it.get("status")=="failed": assert retry>0` 在无 failed 项时
+        # 遍历空集空转通过。改为: 受影响任务(skipped=补救替代/blocked/failed)至少存在一个
+        # 且 retry_count>0 —— 评审状态机下绘图失败去补救路径(skipped), 但仍必须保留失败重试痕迹。
+        assert len(items) > 0, "任务计划项为空, 图未执行"
+        affected = [it for it in items if it.get("status") in ("skipped", "blocked", "failed")]
+        assert len(affected) > 0, "绘图失败场景应存在 被补救替代(skipped)/阻塞(blocked)/失败(failed) 的任务"
+        assert any(it.get("retry_count", 0) > 0 for it in affected), \
+            "受影响任务(含skipped)的retry_count应>0(曾真实失败触发重试)"
     # ===== 新增：最大重试上限熔断测试 =====
     @pytest.mark.asyncio
     async def test_circuit_breaker_max_retry_limit(self, patch_llm_plan, patch_tool_execute_plot_repeated_fail, patch_rag_ok):
-        """多次连续失败，达到最大重试次数，触发熔断，不再继续重试"""
+        """多次连续失败，达到最大重试次数，触发熔断，不再继续重试(或走补救替代)"""
         graph, state, config = _build_state_and_run_graph(RAW_QUERY_QINGHAI)
         result = await graph.ainvoke(state, config=config)
         items = result.get("task_plan_items", [])
         plot_step = next((x for x in items if "algo:plot" in x.get("description", "") or "绘图" in x.get("description", "") or "饼图" in x.get("description", "")), None)
-        if plot_step is None:
-            pytest.skip("Mock计划中未找到绘图步骤，跳过重试上限断言")
+        # ⚠️ 修复: 原为 `if plot_step is None: pytest.skip(...)`, 计划缺失/图没跑时静默跳过,
+        # 掩盖熔断测试本身的失效。改为硬性前置断言。
+        assert plot_step is not None, "Mock计划中必须找到绘图步骤(否则图未执行或计划为空)"
         assert plot_step.get("retry_count", 0) > 0, "连续失败后retry_count应>0"
-        assert plot_step.get("status") in ("blocked", "failed"), "达到最大重试次数，任务应熔断"
+        # 评审状态机: 绘图失败有等价补救(content:generate文字版) → 连续失败后原任务被补救替代(skipped);
+        # 若补救也失败则残留 blocked/failed —— 无论如何不得"假装成功(completed/done)"。
+        assert plot_step.get("status") in ("skipped", "blocked", "failed"), \
+            f"达到最大重试次数，任务应熔断(或补救替代), 实际: {plot_step.get('status')}"
 # ============================================================
 # Test 4: 依赖阻塞传播
 # ============================================================
@@ -523,6 +561,31 @@ class TestDependencyBlocking:
         """强依赖任务：截图失败，OCR和摘要任务自动标记blocked，不执行"""
         graph, state, config = _build_state_and_run_graph(RAW_QUERY_OCR_PIPELINE)
         result = await graph.ainvoke(state, config=config)
+# ============================================================
+# Test 3.5: 默认 recursion_limit 回归 —— 生产默认配置必须能跑完整张计划
+# ============================================================
+@pytest.mark.e2e
+class TestDefaultRecursionLimit:
+    @pytest.mark.asyncio
+    async def test_default_config_runs_6step_plan_to_completion(self, patch_llm_plan, patch_tool_execute_ok, patch_rag_ok):
+        """回归: build_invoke_config() 不显式传 recursion_limit 时,
+        默认 DEFAULT_RECURSION_LIMIT(现100) 必须能跑完一张6步任务计划。
+        此前默认15连3步计划都跑不完(5固定开销+6×4=29), 修正后不得回退。"""
+        from app.services.graph.graph import build_agent_graph, build_invoke_config
+        from app.services.graph.state import init_state
+        graph = build_agent_graph(interrupt_before_approval=False)
+        state = init_state(RAW_QUERY_QINGHAI, session_id="e2e_default_limit", user_id="test_user")
+        config = build_invoke_config(
+            user_id=state["user_id"],
+            session_id=state["session_id"],
+            trace_id=state["trace_id"],
+            # ⚠️ 不传 recursion_limit, 使用生产默认值
+        )
+        result = await graph.ainvoke(state, config=config)
+        assert result.get("task_plan_status") == "completed", \
+            f"默认 recursion_limit 必须跑完6步计划, 实际: {result.get('task_plan_status')}"
+        items = result.get("task_plan_items", [])
+        assert len(items) >= 6, f"6步计划应保留≥6项, 实际: {len(items)}"
         items = result.get("task_plan_items", [])
         screenshot_step = next((x for x in items if "截图" in x.get("description", "")), None)
         ocr_step = next((x for x in items if "OCR" in x.get("description", "")), None)
@@ -837,7 +900,7 @@ class TestGraphRecursionLimit:
         except Exception:
             result = {}
         plan_status = result.get("task_plan_status", "")
-        assert plan_status in ("blocked", "failed", "completed", "executing", "planning", ""), \
+        assert plan_status in ("blocked", "partial", "failed", "completed", "executing", "planning", ""), \
             f"递归超限后task_plan_status应为有效值，实际: {plan_status}"
 
         if langfuse:
@@ -916,3 +979,154 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+# ============================================================
+# 追加片段：TestPureLlmStatusWriteBack
+# 用法：把本文件从下一行开始的内容，整段追加到
+#   apps/server/app/services/graph/tests/test_e2e_dynamic_planning.py
+# 的文件末尾（模块级，不要放进任何已有的 class 里）。
+# 不要改文件名后缀去放进 tests 目录，否则 pytest 会收集它并报 fixture not found。
+# ============================================================
+
+class TestPureLlmStatusWriteBack:
+    def test_pure_llm_steps_reach_completed(self, patch_llm_plan, patch_tool_execute_ok, patch_rag_ok):
+        import asyncio as _asyncio
+        from app.services.graph.graph import build_agent_graph, build_invoke_config
+        from app.services.graph.state import init_state
+
+        async def _run():
+            graph = build_agent_graph(interrupt_before_approval=False)
+            state = init_state(RAW_QUERY_QINGHAI, session_id="test_pure_llm", user_id="test_user")
+            config = build_invoke_config(
+                user_id="test_user",
+                session_id=state["session_id"],
+                trace_id=state["trace_id"],
+                recursion_limit=100,
+            )
+            return await graph.ainvoke(state, config=config)
+
+        result = _asyncio.run(_run())
+        items = result.get("task_plan_items", [])
+        snapshot = [
+            (
+                it.get("step_index"),
+                it.get("status"),
+                it.get("tool_name", ""),
+                bool(it.get("is_dynamic", False)),
+            )
+            for it in items
+        ]
+        assert len(items) > 0, "任务计划项为空，图未执行"
+        pending = [s for s in snapshot if s[1] == "pending"]
+        assert pending == [], f"仍有 pending 步骤: {pending}；全部步骤快照: {snapshot}"
+# ============================================================
+# 追加片段：TestTextStepNotRoutedToPlot （FIX_ORDER v2 第2条验收）
+# 现象：任务4「整合检索文本+图表，撰写项目简报正文」因含"图表"二字被推断为 algo:plot，
+#       调用绘图失败 → 补救 → 被标 skipped。路由 bug 被状态机掩盖。
+# 修复：planner 优先读 item["tool_name"] 显式声明；关键词推断仅兜底，
+#       且绘图兜底收窄为「动词 + 具体图表类型」组合匹配，删除"图表"单词匹配。
+# ============================================================
+class TestTextStepNotRoutedToPlot:
+    def test_text_step_not_routed_to_plot(self, patch_llm_plan, patch_tool_execute_ok, patch_rag_ok):
+        import asyncio as _asyncio
+        from app.services.graph.graph import build_agent_graph, build_invoke_config
+        from app.services.graph.state import init_state
+
+        async def _run():
+            graph = build_agent_graph(interrupt_before_approval=False)
+            state = init_state(RAW_QUERY_QINGHAI, session_id="test_text_route", user_id="test_user")
+            config = build_invoke_config(
+                user_id="test_user",
+                session_id=state["session_id"],
+                trace_id=state["trace_id"],
+                recursion_limit=100,
+            )
+            return await graph.ainvoke(state, config=config)
+
+        result = _asyncio.run(_run())
+        items = result.get("task_plan_items", [])
+        snapshot = [
+            (it.get("step_index"), it.get("status"), it.get("tool_name", ""), it.get("description", ""))
+            for it in items
+        ]
+        assert len(items) > 0, f"任务计划项为空，图未执行: {snapshot}"
+        # 任务4：纯文本撰写步骤，只含"图表"字样，不应被推断为 algo:plot
+        text_step = next(
+            (it for it in items if "撰写项目简报正文" in it.get("description", "")),
+            None,
+        )
+        assert text_step is not None, f"应找到描述含「撰写项目简报正文」的步骤: {snapshot}"
+        text_tool = text_step.get("tool_name", "")
+        assert text_tool != "algo:plot", (
+            f"纯文本步骤不应路由到algo:plot, 实际 tool_name={text_tool!r}; "
+            f"步骤快照: {[(it.get('step_index'), it.get('tool_name', '')) for it in items]}"
+        )
+        # 正向对照: 描述含「绘制…饼图」(动词+图表类型) 的步骤仍必须路由到 algo:plot
+        plot_step = next(
+            (it for it in items if "绘制" in it.get("description", "") and "饼图" in it.get("description", "")),
+            None,
+        )
+        assert plot_step is not None, f"应找到描述含「绘制…饼图」的绘图步骤: {snapshot}"
+        plot_tool = plot_step.get("tool_name", "")
+        assert plot_tool == "algo:plot", (
+            f"明确的绘图步骤(绘制+饼图)仍应路由到algo:plot, 实际 tool_name={plot_tool!r}; "
+            f"步骤快照: {[(it.get('step_index'), it.get('tool_name', '')) for it in items]}"
+        )
+# ============================================================
+# 追加片段：TestNoFakeScreenshotRemedy （FIX_ORDER v2 第3条验收）
+# 现象：补救逻辑对所有失败工具统一走 content:generate。截图失败生成一篇
+#       「截图失败，无法提供图片」的文档，content_length 达标，被判定为有效
+#       替代交付物，原任务转 skipped，计划终态 partial → 用字数冒充内容。
+# 修复：_pick_remedy_tool(failed_tool) -> tuple[str, dict] | None 语义等价映射；
+#       image:screenshot / browser:* → None（不追加补救，原任务保持 blocked）。
+# 注：不走 e2e 关键词路由 —— task1「截图本地项目文档」含"文档"二字会被
+#     need_file_gen 宽泛词(既有行为)抢先路由到 content:generate，根本到不了
+#     image:screenshot。因此本测试直测 task_plan_collect_node 的补救决策层
+#     （同现有 test_dependency_chain_propagation 模式）。
+# ============================================================
+class TestNoFakeScreenshotRemedy:
+    def test_screenshot_failure_has_no_fake_remedy(self):
+        """截图失败 → 无等价补救工具 → 不追加 content:generate 假补救，任务保持 blocked"""
+        from app.services.graph.nodes import _pick_remedy_tool, task_plan_collect_node
+        from app.services.graph.state import init_state
+
+        # 先直测映射本身：image:screenshot / browser:* → None（保守，不补救不冒充）
+        assert _pick_remedy_tool("image:screenshot") is None, \
+            f"image:screenshot 失败不应有等价补救，实际: {_pick_remedy_tool('image:screenshot')}"
+        assert _pick_remedy_tool("browser:search") is None, \
+            f"browser:* 失败不应有等价补救，实际: {_pick_remedy_tool('browser:search')}"
+        # 正向对照：algo:plot → content:generate（图→文字说明，语义等价可接受）
+        plot_spec = _pick_remedy_tool("algo:plot")
+        assert plot_spec is not None and plot_spec[0] == "content:generate", \
+            f"algo:plot 失败应映射到 content:generate 文字说明, 实际: {plot_spec}"
+
+        state = init_state(RAW_QUERY_OCR_PIPELINE)
+        state["task_plan_items"] = [
+            {"step_index": 1, "description": "截图本地项目文档", "status": "pending", "depends_on": [], "priority": "P0", "deliverable": "截图文件", "expected_output": "截图文件", "retry_count": 0},
+            {"step_index": 2, "description": "OCR识别文字", "status": "pending", "depends_on": [1], "priority": "P1", "deliverable": "识别文字", "expected_output": "识别文字", "retry_count": 0},
+            {"step_index": 3, "description": "基于OCR结果撰写摘要", "status": "pending", "depends_on": [2], "priority": "P1", "deliverable": "摘要文档", "expected_output": "摘要文档", "retry_count": 0},
+        ]
+        state["task_plan_current_idx"] = 1
+        state["task_plan_results"] = []
+        state["tool_result"] = {"ok": False, "error": "截图失败: 窗口未找到"}
+        state["tool_name"] = "image:screenshot"
+        result = asyncio.run(task_plan_collect_node(state))
+        items = result.get("task_plan_items", [])
+        step1 = next((x for x in items if x["step_index"] == 1), None)
+        assert step1 is not None
+        # 截图失败无等价补救 → 任务保持 blocked（修复单红线：不得转 skipped）
+        assert step1.get("status") == "blocked", (
+            f"截图失败后无等价补救，截图步骤应保持blocked, 实际: {step1.get('status')}; "
+            f"blocked_reason={step1.get('blocked_reason', '')}"
+        )
+        # 不得出现 content:generate 动态补救步骤
+        fake_remedies = [
+            it for it in items
+            if it.get("tool_name", "") == "content:generate"
+            and (it.get("is_dynamic", False) or it.get("remedy_for") is not None)
+        ]
+        assert fake_remedies == [], (
+            f"截图失败不应产生content:generate假补救步骤, 实际: "
+            f"{[(it.get('step_index'), it.get('description', '')) for it in fake_remedies]}; "
+            f"全部步骤: {[(it.get('step_index'), it.get('status'), it.get('tool_name', '')) for it in items]}"
+        )

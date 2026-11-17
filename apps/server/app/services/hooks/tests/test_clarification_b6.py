@@ -112,6 +112,47 @@ class TestClarificationWithHooks:
         out = asyncio.run(gi.clarification_with_hooks(state))
         assert out["needs_clarification"] is False
 
+    def test_low_confidence_falls_back_to_unconditional(self, monkeypatch):
+        """路由低置信度送入澄清节点、但规则澄清器未命中场景 → 降级无条件澄清，禁止静默丢弃请求"""
+        import app.services.hooks.plugins.registry as preg
+        from app.services.hooks import graph_integration as gi
+
+        monkeypatch.setattr(gi, "init_hooks", lambda: None)
+        monkeypatch.setattr(preg, "load_plugin_config", lambda: {"clarifier": {"type": "rule"}})
+
+        class _NoClarify(_FakeClarifier):
+            def __init__(self):
+                from app.services.hooks.plugins.intent.clarifier import ClarificationResult
+
+                super().__init__(ClarificationResult(need_clarification=False))
+
+        monkeypatch.setattr(preg, "get_plugin_registry", lambda: _FakeReg(_NoClarify()))
+
+        # 模拟 route_after_llm 因低置信度把请求送入 clarification_node
+        state = {"raw_query": "帮我弄一下", "route_confidence": 0.35}
+        out = asyncio.run(gi.clarification_with_hooks(state))
+        assert out["needs_clarification"] is True
+        assert out.get("clarification_message")
+        assert out.get("clarification_reason_code") == "UNABLE_TO_PARSE"
+
+    def test_high_confidence_not_needed_stays_false(self, monkeypatch):
+        """规则澄清器判定不需要澄清、且路由置信度足够高 → 保持 needs_clarification=False"""
+        import app.services.hooks.plugins.registry as preg
+        from app.services.hooks import graph_integration as gi
+
+        monkeypatch.setattr(gi, "init_hooks", lambda: None)
+        monkeypatch.setattr(preg, "load_plugin_config", lambda: {"clarifier": {"type": "rule"}})
+
+        class _NoClarify(_FakeClarifier):
+            def __init__(self):
+                from app.services.hooks.plugins.intent.clarifier import ClarificationResult
+
+                super().__init__(ClarificationResult(need_clarification=False))
+
+        monkeypatch.setattr(preg, "get_plugin_registry", lambda: _FakeReg(_NoClarify()))
+        state = {"raw_query": "打开记事本", "route_confidence": 0.9}
+        out = asyncio.run(gi.clarification_with_hooks(state))
+        assert out["needs_clarification"] is False
 
 class TestClarificationNodePlain:
     def test_emits_structured_envelope(self):

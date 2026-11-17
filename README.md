@@ -55,6 +55,65 @@ pnpm dev:server
 - `POST /automation/handle-alert`
 - `POST /agent/command`
 - `POST /agent/solve-problems`
+- `GET /yolo/status`
+- `POST /yolo/detect`
+
+### YOLO 目标检测
+
+YOLO 服务提供目标检测能力（类别 + 边界框 + 置信度），支持两种引擎：
+
+- **ultralytics**（推荐）：`pip install ultralytics` 后首次运行自动下载 `yolov8n.pt` 权重
+- **onnxruntime**（轻量降级）：把 `YOLO_MODEL` 指向本地 `.onnx` 模型即可，无需额外安装依赖
+
+模型权重查找顺序：绝对路径 → 当前工作目录 → `apps/server/models/`（默认权重目录，已被 `.gitignore` 忽略）。
+国内网络下若自动下载失败，可手动把权重放到 `apps/server/models/yolov8n.pt`。
+
+环境变量（默认已可用，无需配置）：
+
+```bash
+YOLO_ENABLED=true
+YOLO_ENGINE=auto        # auto / ultralytics / onnx
+YOLO_MODEL=yolov8n.pt   # ultralytics 模型名或 .onnx 文件路径
+YOLO_DEVICE=cpu         # cpu / cuda / auto
+YOLO_CONF=0.25
+YOLO_IOU=0.45
+YOLO_IMAGE_SIDE=1280    # 图片最长边压缩（CPU 提速）
+YOLO_INPUT_SIZE=640     # onnx 引擎 letterbox 尺寸
+```
+
+#### `POST /yolo/detect` 请求示例
+
+```json
+{
+  "image_path": "C:/Users/user/Pictures/screenshot.png"
+}
+```
+
+或 base64：
+
+```json
+{
+  "image_base64": "data:image/png;base64,iVBORw0KGgo...",
+  "classes": ["person", "car"],
+  "conf": 0.3
+}
+```
+
+返回示例：
+
+```json
+{
+  "success": true,
+  "count": 2,
+  "engine": "ultralytics",
+  "model": "yolov8n.pt",
+  "image_size": [1920, 1080],
+  "detections": [
+    { "class_id": 0, "class_name": "person", "confidence": 0.92, "bbox": [120, 80, 260, 460] },
+    { "class_id": 2, "class_name": "car", "confidence": 0.87, "bbox": [640, 420, 1180, 760] }
+  ]
+}
+```
 
 ### `/chat/agent` 请求示例
 ```json

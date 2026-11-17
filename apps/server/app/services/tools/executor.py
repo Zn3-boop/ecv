@@ -15,6 +15,8 @@ except ImportError:
     winreg = None
 
 import aiohttp
+import ipaddress
+import urllib.parse
 
 from app.services.software_index import find_software
 from app.services.tool_registry import tool_registry
@@ -186,18 +188,169 @@ _SHELL_METACHAR_NAMES = {
     "<": "小于号(<)",
     ">": "大于号(>)",
 }
+# 写文件类工具：输出路径禁止指向系统目录（防绝对路径直达 C:\\Windows\\ 等）
+_EXEC_FILE_WRITE_TOOLS = ("content:generate", "algo:plot", "image:screenshot", "ide:launch")
+# URL 型参数 key 特征（跳过 shell 元字符检查，改做 SSRF 检查）
+_EXEC_URL_KEY_HINTS = ("url", "link", "endpoint", "uri", "href", "site", "callback", "webhook")
+_EXEC_SYSTEM_DIRS = ("windows", "system32", "syswow64", "system")
+
+
+def _exec_is_url_like_key(key: str) -> bool:
+    k = (key or "").lower()
+    return any(h in k for h in _EXEC_URL_KEY_HINTS) or k in ("link", "src_url")
+
+
+def _is_url_value(value: str) -> bool:
+    """按值分类：值以 http(s):// 开头视为 URL（覆盖 src=https://... 等按键名无法识别的情况）。"""
+    v = (value or "").strip().lower()
+    return v.startswith(("http://", "https://"))
+
+
+def _exec_normalize_ipv4_variant(hostname: str):
+    """
+    解析 IPv4 非标准写法（SSRF 绕过变体）：
+      - 十进制整数: 2130706433 → 127.0.0.1
+      - 十六进制整数: 0x7f000001 → 127.0.0.1
+      - 分段缩写: 127.1 → 127.0.0.1, 0x7f.0.0.1 → 127.0.0.1
+    无法识别返回 None。
+    """
+    if not hostname or not re.match(r"^[0-9a-fx.]+$", hostname, re.IGNORECASE):
+        return None
+    h = hostname.lower()
+    if "." not in h and ":" in h:
+        return None  # 交给 ipaddress 处理（IPv6 / IPv4-mapped）
+    try:
+        if "." not in h:
+            base = 16 if h.startswith("0x") else 10
+            n = int(h, base)
+            if 0 <= n <= 0xFFFFFFFF:
+                return ipaddress.IPv4Address(n)
+            return None
+        parts = h.split(".")
+        if len(parts) > 4:
+            return None
+        nums: list[int] = []
+        for p in parts:
+            if not p or len(p) > 6:
+                return None
+            try:
+                base = 16 if p.startswith("0x") else 10
+                n = int(p, base)
+            except ValueError:
+                return None
+            if not (0 <= n <= 0xFFFFFFFF):
+                return None
+            nums.append(n)
+        if nums[-1] >= 256 and len(nums) == 2:
+            addr = nums[0] * 0x10000 + nums[1]
+        elif nums[-1] >= 256 and len(nums) == 3:
+            addr = nums[0] * 0x1000000 + nums[1] * 0x10000 + nums[2]
+        else:
+            while len(nums) < 4:
+                nums.append(0)
+            addr = 0
+            for n in nums:
+                addr = addr * 256 + n
+        if 0 <= addr <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(addr)
+    except Exception:
+        return None
+    return None
+
+
+def _exec_is_ssrf_url(value: str) -> bool:
+    """SSRF 检测：本地/内网/云元数据/保留地址 + IP 变体（十进制/hex/缩写/IPv4-mapped)→ True（应拦截）。"""
+    if not isinstance(value, str):
+        return False
+    s = value.strip()
+    if not s.lower().startswith(("http://", "https://")):
+        return False
+    try:
+        hostname = (urllib.parse.urlparse(s).hostname or "").strip().lower().rstrip(".")
+    except Exception:
+        return False
+    if not hostname:
+        return False
+    if hostname == "localhost" or hostname.endswith((".localhost", ".local", ".internal")):
+        return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip = _exec_normalize_ipv4_variant(hostname)
+    if ip is None:
+        return False
+    # IPv4-mapped IPv6 拆出内嵌 IPv4 再判断
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.version == 4:
+        n = int(ip)
+        if 0x64400000 <= n < 0x64400000 + (1 << 22):  # 100.64.0.0/10 CGNAT
+            return True
+        if n == 0:
+            return True
+    return bool(ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_reserved or ip.is_multicast)
+
+
+def _exec_is_system_dir(value: str) -> bool:
+    if not value:
+        return False
+    p = str(value).strip().replace("/", os.sep)
+    parts = [x.lower() for x in p.split(os.sep) if x]
+    return any(part in _EXEC_SYSTEM_DIRS for part in parts)
 
 
 def _guard_pre_check(tool: str, params: dict[str, Any]) -> dict[str, Any] | None:
     """
     P0: 工具执行前安全预检。
     拦截路径/查询等字符串参数中的 shell 元字符，防止命令注入；
-    拦截路径型参数的 `..` 逃逸，防止路径穿越/越界文件写入。
+    拦截路径型参数的 `..` 逃逸（含 URL 编码变体），防止路径穿越/越界文件写入；
+    URL 型参数跳过 shell 元字符检查（& 是合法查询分隔符），改做 SSRF 防护；
+    写文件类工具禁止输出到系统目录。
     返回 None 表示放行；返回 dict 表示拦截（error_type=security，禁止重试）。
     """
     for key, value in params.items():
         if not isinstance(value, str):
             continue
+
+        is_url_val = _exec_is_url_like_key(key) or _is_url_value(value)
+        # 仅"由 HTTP 客户端消费"的工具豁免 shell 元字符（& 是合法查询分隔符）
+        # ⚠️ app:launch 的 url 会进入 cmd /c start（desktop-executor.cjs），必须保留元字符检查防命令注入
+        http_consumed = tool in ("network:request", "browser:execute")
+        if is_url_val or tool in ("network:request", "browser:search", "browser:execute"):
+            if _exec_is_ssrf_url(value):
+                return {
+                    "error": f"参数 {key} 指向本地/内网地址，SSRF风险，已拦截",
+                    "error_type": "security",
+                    "blocked": True,
+                    "suggestion": f"参数 {key} 不允许访问 localhost / 内网 / 云元数据地址",
+                }
+            if is_url_val and http_consumed:
+                continue  # HTTP 客户端消费的 URL：& 是合法查询分隔符，跳过元字符检查
+
+        # H10 类#2: 路径穿越 / 越界文件写入（含 URL 编码变体）
+        _k = (key or "").lower()
+        if _k in ("out", "src", "image", "script") or any(h in _k for h in ("path", "file", "dir", "folder")):
+            if ".." in value:
+                raw_hits = "..\\" in value or "../" in value
+                if not raw_hits:
+                    decoded = urllib.parse.unquote(value)
+                    raw_hits = "..\\" in decoded or "../" in decoded
+                if raw_hits:
+                    return {
+                        "error": f"参数 {key} 含路径穿越(..)，已拦截，越界写入风险",
+                        "error_type": "security",
+                        "blocked": True,
+                        "suggestion": f"参数 {key} 不允许包含 .. 逃逸路径，请使用工作区内绝对路径",
+                    }
+            # 写文件类工具禁止写入系统目录
+            if tool in _EXEC_FILE_WRITE_TOOLS and _exec_is_system_dir(value):
+                return {
+                    "error": f"参数 {key} 指向系统目录，禁止写文件工具越界写入",
+                    "error_type": "security",
+                    "blocked": True,
+                    "suggestion": f"参数 {key} 不允许写入 Windows 系统目录，请使用用户目录",
+                }
+
         for ch in _SHELL_METACHARS:
             if ch in value:
                 name = _SHELL_METACHAR_NAMES.get(ch, ch)
@@ -206,16 +359,6 @@ def _guard_pre_check(tool: str, params: dict[str, Any]) -> dict[str, Any] | None
                     "error_type": "security",
                     "blocked": True,
                     "suggestion": f"参数 {key} 不允许包含 shell 元字符，请去掉 {name}",
-                }
-        # H10 类#2: 路径穿越 / 越界文件写入
-        _k = (key or "").lower()
-        if _k in ("out", "src", "image", "script") or any(h in _k for h in ("path", "file", "dir", "folder")):
-            if ".." in value and ("..\\" in value or "../" in value):
-                return {
-                    "error": f"参数 {key} 含路径穿越(..)，已拦截，越界写入风险",
-                    "error_type": "security",
-                    "blocked": True,
-                    "suggestion": f"参数 {key} 不允许包含 .. 逃逸路径，请使用工作区内绝对路径",
                 }
     return None
 

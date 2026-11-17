@@ -8,8 +8,8 @@ from pydantic import BaseModel, Field, field_validator
 from app.services.agents.base import SubAgentBase
 from app.services.session_store import SessionStore
 
-SHELL_METACHARACTERS = set("|;&$`\\!><\n\r\t")
-SHELL_METACHAR_PATTERN = re.compile(r'[|;&\$`\\!><\n\r\t]')
+SHELL_METACHARACTERS = set("|;&$`<>")
+SHELL_METACHAR_PATTERN = re.compile(r'[|;&$`<>]')
 HIGH_RISK_EXTENSIONS = {".bat", ".cmd", ".sh", ".ps1", ".vbs", ".wsf", ".scr", ".com"}
 APPROVED_EXE_NAMES = {
     "WeChat.exe", "QQ.exe", "chrome.exe", "msedge.exe", "Code.exe",

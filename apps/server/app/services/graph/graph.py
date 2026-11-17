@@ -26,7 +26,14 @@ logger = logging.getLogger(__name__)
 
 ROUTE_CONFIDENCE_THRESHOLD = float(os.getenv("ROUTE_CONFIDENCE_THRESHOLD", "0.7"))
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", "2"))
-DEFAULT_RECURSION_LIMIT = int(os.getenv("GRAPH_RECURSION_LIMIT", "15"))
+# ⚠️ 修复: 默认递归上限从 15 提升到 100。
+# 之前 15 在"recursion_limit 修正前"从未生效(LangGraph 读不到 configurable 里的值, 用默认 10007 兜底),
+# 修正后 15 真正生效, 却连一张 6 步任务计划都跑不完:
+#   固定开销 5 步(fast_brain→detect_intent→extract_entities→route_llm→planning_node)
+#   + 每任务 4 步(task_planner→agent/collect→planner 循环) ≈ 5 + 6×4 = 29 > 15
+# 10 步计划需要 45, 留出补救/重试余量, 默认上线 100。
+# 生产可通过 GRAPH_RECURSION_LIMIT 环境变量覆盖。
+DEFAULT_RECURSION_LIMIT = int(os.getenv("GRAPH_RECURSION_LIMIT", "100"))
 MAX_CORRECTION_LOOP = int(os.getenv("MAX_CORRECTION_LOOP", "2"))
 
 
@@ -161,8 +168,9 @@ def route_after_supervisor(state: AgentState) -> str:
     return END
 
 
-def route_after_governor(state: AgentState) -> str:
-    return END
+# ⚠️ 注意: route_after_governor 的唯一定义在 nodes.py(L1943)。
+# build_agent_graph 内部 `from app.services.graph.nodes import (...)` 局部导入会遮蔽本模块同名函数,
+# 因此这里的任何模块级同名函数都是死代码(评审指出"同名双份迟早出事")。已删除, 不在 graph.py 重复定义。
 
 
 def approval_node(state: AgentState) -> dict:
@@ -444,8 +452,13 @@ def build_agent_graph(
     )
 
     cp = get_checkpointer() if checkpointer is _UNSET else checkpointer
-    interrupt_nodes = ["approval_node"] if interrupt_before_approval else []
-    interrupt_nodes.append("hitl_approval_node")
+    # ⚠️ 修复: interrupt_before_approval=False 时, hitl_approval_node 不应再无条件进 interrupt_before。
+    # 之前 approval_node 受开关控制, 但 hitl_approval_node 无条件 append,
+    # 导致"关闭HITL"的调用方仍会在 hitl_approval_node 处静默中断, ainvoke 正常返回但图没跑完,
+    # 测试却因断言宽松而通过(见 test_plan_status_completes 允许 executing/planning 的历史问题)。
+    interrupt_nodes = (
+        ["approval_node", "hitl_approval_node"] if interrupt_before_approval else []
+    )
 
     graph = builder.compile(
         checkpointer=cp,
@@ -468,7 +481,11 @@ def build_invoke_config(
             callbacks.append(handler)
     except Exception:
         pass
+    # ⚠️ recursion_limit 必须放在顶层：LangGraph 的 pregel/main.py 只读 config["recursion_limit"]，
+    # 放在 configurable 内层会被忽略（实测铱 langgraph 默认 10007 上限，项目配置 15/25/50 从未生效）。
+    # configurable 内保留一份兼容 demo.py 等内部读取方。
     config: dict[str, Any] = {
+        "recursion_limit": recursion_limit,
         "configurable": {
             "thread_id": f"{user_id}_{session_id}",
             "trace_id": trace_id,

@@ -1,0 +1,39 @@
+# ============================================================
+# 追加片段：TestPureLlmStatusWriteBack
+# 用法：把本文件从下一行开始的内容，整段追加到
+#   apps/server/app/services/graph/tests/test_e2e_dynamic_planning.py
+# 的文件末尾（模块级，不要放进任何已有的 class 里）。
+# 不要改文件名后缀去放进 tests 目录，否则 pytest 会收集它并报 fixture not found。
+# ============================================================
+
+class TestPureLlmStatusWriteBack:
+    def test_pure_llm_steps_reach_completed(self, patch_llm_plan, patch_tool_execute_ok, patch_rag_ok):
+        import asyncio as _asyncio
+        from app.services.graph.graph import build_agent_graph, build_invoke_config
+        from app.services.graph.state import init_state
+
+        async def _run():
+            graph = build_agent_graph(interrupt_before_approval=False)
+            state = init_state(RAW_QUERY_QINGHAI, session_id="test_pure_llm", user_id="test_user")
+            config = build_invoke_config(
+                user_id="test_user",
+                session_id=state["session_id"],
+                trace_id=state["trace_id"],
+                recursion_limit=100,
+            )
+            return await graph.ainvoke(state, config=config)
+
+        result = _asyncio.run(_run())
+        items = result.get("task_plan_items", [])
+        snapshot = [
+            (
+                it.get("step_index"),
+                it.get("status"),
+                it.get("tool_name", ""),
+                bool(it.get("is_dynamic", False)),
+            )
+            for it in items
+        ]
+        assert len(items) > 0, "任务计划项为空，图未执行"
+        pending = [s for s in snapshot if s[1] == "pending"]
+        assert pending == [], f"仍有 pending 步骤: {pending}；全部步骤快照: {snapshot}"

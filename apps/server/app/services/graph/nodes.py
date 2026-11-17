@@ -37,6 +37,30 @@ def _get_traced_execution():
 
         return _mock_span
 
+# ⚠️ FIX_ORDER v2 第3条: 补救工具必须语义等价(防"第二轮空转")。
+# 截图失败生成一篇"截图失败，无法提供图片"的文档 → 用字数冒充内容, 是假补救;
+# 补救步骤没有等价替代物时返回 None, 不追加补救, 原任务保持 blocked(blocked_reason 保留原始原因)。
+# 映射表参考 docs/task_plan_state_machine.md 四、补救工具必须语义等价。
+def _pick_remedy_tool(original_tool: str) -> tuple[str, dict] | None:
+    """根据失败的原工具选择语义等价的补救工具。
+
+    返回 (remedy_tool_name, remedy_tool_args)；无等价补救时返回 None
+    （不追加任何补救步骤，原任务保持 blocked）。
+    """
+    if not original_tool:
+        # 纯 LLM 步骤失败但没有工具上下文：保守返回 None，由重试路径处理，不伪造补救
+        return None
+    if original_tool.startswith("image:screenshot") or original_tool.startswith("browser:"):
+        # 截图/浏览器操作失败无法用文字文档替代（截图是图像交付物，browser 是动作交付物）
+        return None
+    if original_tool.startswith("content:"):
+        # 内容生成失败 → 用同族 content:generate 重试一次补救（生成任务失败，重新生成）
+        return (original_tool, {})
+    if original_tool.startswith("algo:"):
+        # 算法/绘图失败 → 用 content:generate 生成文字版数据说明替代（图→文字说明，可接受）
+        return ("content:generate", {"task": "将图表数据转为文字版数据说明", "content_type": "text"})
+    # 其余工具（rag/web:search/image:ocr/ide:launch 等）：无统一等价补救，保守不追加
+    return None
 
 async def _detect_intent(raw_query: str) -> tuple[str, float]:
     if LLM_MODE == "real":
@@ -1442,41 +1466,63 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
         # ========== 工具调用触发：根据任务描述/预期输出判断是否需要调用工具 ==========
         tool_call_result = None
         if exec_ok:
-            desc_lower = description.lower()
-            output_lower = expected_output.lower()
-            need_file_gen = any(k in desc_lower or k in output_lower for k in (
-                "生成文档", "生成文件", "word", "ppt", "html", "文档", "材料包", "面试材料",
-                "简历", "架构图", "mermaid", "流程图",
-            ))
-            need_plot = any(k in desc_lower or k in output_lower for k in (
-                "绘图", "画图", "可视化", "图表", "柱状图", "折线图", "饼图", "chart", "plot",
-            ))
-            need_image = any(k in desc_lower or k in output_lower for k in (
-                "截图", "截屏", "screenshot",
-            ))
-            if need_file_gen:
-                tool_name_triggered = "content:generate"
-                content_type = "word" if "word" in output_lower else "ppt" if "ppt" in output_lower else "html" if "html" in output_lower else "document"
-                tool_args_triggered = {"task": description, "content_type": content_type}
-                tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
-                history_log.append(f"tool_trigger: 任务{next_idx}触发content:generate, content_type={content_type}")
-            elif need_plot:
-                tool_name_triggered = "algo:plot"
-                chart_type = "bar"
-                if "折线" in desc_lower or "折线" in output_lower or "line" in desc_lower:
-                    chart_type = "line"
-                elif "饼" in desc_lower or "饼" in output_lower or "pie" in desc_lower:
-                    chart_type = "pie"
-                tool_args_triggered = {"chart_type": chart_type, "title": description[:100]}
-                tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
-                history_log.append(f"tool_trigger: 任务{next_idx}触发algo:plot, chart_type={chart_type}")
-            elif need_image:
-                tool_name_triggered = "image:screenshot"
-                tool_args_triggered = {"region": "", "output_path": ""}
-                tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
-                history_log.append(f"tool_trigger: 任务{next_idx}触发image:screenshot")
+            # ⚠️ FIX_ORDER v2 第2条: 优先读 item["tool_name"] 显式工具声明,
+            # 关键词推断仅作兜底。消除"中文描述里恰好带'图表'两字就误调绘图工具"的脆弱设计
+            # (state.py TaskPlanItemModel 已声明 tool_name/tool_args 字段)。
+            explicit_tool_name = str(target_item.get("tool_name", "") or "").strip()
+            if explicit_tool_name:
+                tool_call_result = {
+                    "tool_name": explicit_tool_name,
+                    "tool_args": dict(target_item.get("tool_args") or {}),
+                }
+                history_log.append(f"tool_trigger: 任务{next_idx}按显式tool_name触发{explicit_tool_name}")
+            else:
+                desc_lower = description.lower()
+                output_lower = expected_output.lower()
+                need_file_gen = any(k in desc_lower or k in output_lower for k in (
+                    "生成文档", "生成文件", "word", "ppt", "html", "文档", "材料包", "面试材料",
+                    "简历", "架构图", "mermaid", "流程图",
+                ))
+                # FIX_ORDER v2 第2条: 收窄为"动词 + 具体图表类型"组合匹配, 删除宽泛的"图表/绘图/可视化"单词匹配。
+                plot_verbs = ("绘制", "画", "生成", "制作")
+                plot_chart_types = ("饼图", "柱状图", "柱图", "折线图", "线图", "散点图", "面积图", "bar", "pie", "line")
+                need_plot = (
+                    any(v in desc_lower or v in output_lower for v in plot_verbs)
+                    and any(t in desc_lower or t in output_lower for t in plot_chart_types)
+                )
+                need_image = any(k in desc_lower or k in output_lower for k in (
+                    "截图", "截屏", "screenshot",
+                ))
+                if need_file_gen:
+                    tool_name_triggered = "content:generate"
+                    content_type = "word" if "word" in output_lower else "ppt" if "ppt" in output_lower else "html" if "html" in output_lower else "document"
+                    tool_args_triggered = {"task": description, "content_type": content_type}
+                    tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
+                    history_log.append(f"tool_trigger: 任务{next_idx}触发content:generate, content_type={content_type}")
+                elif need_plot:
+                    tool_name_triggered = "algo:plot"
+                    chart_type = "bar"
+                    if "折线" in desc_lower or "折线" in output_lower or "line" in desc_lower:
+                        chart_type = "line"
+                    elif "饼" in desc_lower or "饼" in output_lower or "pie" in desc_lower:
+                        chart_type = "pie"
+                    tool_args_triggered = {"chart_type": chart_type, "title": description[:100]}
+                    tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
+                    history_log.append(f"tool_trigger: 任务{next_idx}触发algo:plot, chart_type={chart_type}")
+                elif need_image:
+                    tool_name_triggered = "image:screenshot"
+                    tool_args_triggered = {"region": "", "output_path": ""}
+                    tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
+                    history_log.append(f"tool_trigger: 任务{next_idx}触发image:screenshot")
 
         if tool_call_result and exec_ok:
+            # ⚠️ FIX_ORDER v2 第2条: 触发工具后把 tool_name/tool_args 写回 item,
+            # 使最终 state 中 item 携带真实路由(供测试断言与下游collect使用), 不再依赖描述关键词回推。
+            for _it in items:
+                if _it["step_index"] == next_idx:
+                    _it["tool_name"] = tool_call_result["tool_name"]
+                    _it["tool_args"] = tool_call_result["tool_args"]
+                    break
             try:
                 from app.services.tools.executor import _execute_single_tool
                 _tr = await _execute_single_tool(
@@ -1583,45 +1629,74 @@ async def task_plan_collect_node(state: AgentState) -> dict[str, Any]:
                         it["status"] = "blocked"
                         it["blocked_reason"] = f"执行失败: {err}"
                         logger.warning(f"Task-Planner: 任务{current_idx}执行失败: {err}, retry_count={it['retry_count']}")
+                    # ⚠️ 防"补救的补救"级联(FIX_ORDER v2 第1条): 当前任务本身是补救步骤且再次失败时,
+                    # 不再追加新补救步骤。否则补救步骤失败→追加"解决任务N执行失败"→又失败→追加…
+                    # 实测 mock 计划仅7步, 级联出任务9/10 后 blocked 无出口, 图自环到递归上限。
+                    # ⚠️ FIX_ORDER v2 第3条: 补救工具必须语义等价。截图/browser失败无文字等价替代,
+                    # _pick_remedy_tool 返回 None → 不追加补救, 原任务保持 blocked(blocked_reason 保留原始原因)。
+                    remedy_spec = _pick_remedy_tool(tool_name)
+                    is_self_remedy = "解决任务" in str(it.get("description", "")) or "修复任务" in str(it.get("description", ""))
                     remedy_count = sum(1 for x in items if "解决任务" in x.get("description", "") or "修复任务" in x.get("description", ""))
-                    if remedy_count < MAX_REMEDY_STEPS:
+                    if not is_self_remedy and remedy_count < MAX_REMEDY_STEPS and remedy_spec is not None:
                         new_idx = max(x["step_index"] for x in items) + 1 if items else 0
+                        remedy_tool_name, remedy_tool_args = remedy_spec
                         items.append({
                             "step_index": new_idx,
-                            "agent": "clarification_node",
-                            "action": "clarify",
+                            "agent": "content_gen_agent_node",
+                            "action": "remedy",
                             "description": f"解决任务{current_idx}执行失败: {err}",
                             "depends_on": [],
                             "priority": "P0",
                             "deliverable": f"修复任务{current_idx}",
                             "status": "pending",
+                            "is_dynamic": True,
+                            "tool_name": remedy_tool_name,
+                            "tool_args": remedy_tool_args,
+                            "remedy_for": current_idx,
                         })
+                        logger.info(f"Task-Planner: 任务{current_idx}失败, 追加语义等价补救步骤{new_idx}({remedy_tool_name})")
                     else:
-                        logger.warning(f"Task-Planner: 补救步骤已达上限({MAX_REMEDY_STEPS}), 不再追加, 任务{current_idx}标记failed")
-                        it["status"] = "failed"
-                        it["blocked_reason"] = f"执行失败且补救上限耗尽: {err}"
+                        if remedy_spec is None:
+                            logger.warning(f"Task-Planner: 任务{current_idx}失败但无等价补救工具({tool_name}), 不追加补救, 保持blocked")
+                        else:
+                            logger.warning(f"Task-Planner: 补救步骤已达上限({MAX_REMEDY_STEPS}), 不再追加, 任务{current_idx}标记failed")
+                            it["status"] = "failed"
+                            it["blocked_reason"] = f"执行失败且补救上限耗尽: {err}"
                     inc_counter("task_plan_blocked_total")
                 elif is_degraded:
                     it["status"] = "blocked"
                     it["blocked_reason"] = f"工具降级: {degradation_type or warning or 'unknown degradation'}"
                     logger.warning(f"Task-Planner: 任务{current_idx}工具降级阻塞: {degradation_type}")
+                    # ⚠️ 防"补救的补救"级联(FIX_ORDER v2 第1条): 降级场景补救步骤自身再失败时同样不级联。
+                    # ⚠️ FIX_ORDER v2 第3条: 降级补救同样要求语义等价, 截图/browser降级无等价补救时不追加。
+                    remedy_spec = _pick_remedy_tool(tool_name)
+                    is_self_remedy = "解决任务" in str(it.get("description", "")) or "修复任务" in str(it.get("description", ""))
                     remedy_count = sum(1 for x in items if "解决任务" in x.get("description", "") or "修复任务" in x.get("description", ""))
-                    if remedy_count < MAX_REMEDY_STEPS:
+                    if not is_self_remedy and remedy_count < MAX_REMEDY_STEPS and remedy_spec is not None:
                         new_idx = max(x["step_index"] for x in items) + 1 if items else 0
+                        remedy_tool_name, remedy_tool_args = remedy_spec
                         items.append({
                             "step_index": new_idx,
-                            "agent": "clarification_node",
-                            "action": "clarify",
+                            "agent": "content_gen_agent_node",
+                            "action": "remedy",
                             "description": f"修复任务{current_idx}工具降级: {degradation_type}",
                             "depends_on": [],
                             "priority": "P0",
                             "deliverable": f"解除任务{current_idx}降级({degradation_type})",
                             "status": "pending",
+                            "is_dynamic": True,
+                            "tool_name": remedy_tool_name,
+                            "tool_args": remedy_tool_args,
+                            "remedy_for": current_idx,
                         })
+                        logger.info(f"Task-Planner: 任务{current_idx}降级, 追加语义等价补救步骤{new_idx}({remedy_tool_name})")
                     else:
-                        logger.warning(f"Task-Planner: 补救步骤已达上限({MAX_REMEDY_STEPS}), 不再追加降级补救")
-                        it["status"] = "failed"
-                        it["blocked_reason"] = f"工具降级且补救上限耗尽: {degradation_type}"
+                        if remedy_spec is None:
+                            logger.warning(f"Task-Planner: 任务{current_idx}降级但无等价补救工具({tool_name}), 不追加补救, 保持blocked")
+                        else:
+                            logger.warning(f"Task-Planner: 补救步骤已达上限({MAX_REMEDY_STEPS}), 不再追加降级补救")
+                            it["status"] = "failed"
+                            it["blocked_reason"] = f"工具降级且补救上限耗尽: {degradation_type}"
                     inc_counter("task_plan_degraded_total")
                 elif content_length > 0 and content_length < 200:
                     it["status"] = "blocked"
@@ -1795,8 +1870,16 @@ def route_after_task_plan(state: AgentState) -> str:
         if route_target:
             logger.warning(f"route_after_task_plan: route_target={route_target}不在白名单, 降级到task_planner_node")
         return "task_planner_node"
-    if plan_status == "blocked":
-        return "task_planner_node"
+    if plan_status in ("blocked", "partial"):
+        # ⚠️ 自环修复(FIX_ORDER v2 第1条): blocked/partial 是终态, 不许回 task_planner_node。
+        # 之前: blocked -> task_planner_node, 而 planner 在"无pending且有blocked"时又返回 blocked,
+        # 形成 planner<->blocked 无限自环, 直到 recursion_limit 触顶(GraphRecursionError 30/10007)。
+        # 实测: 补救步骤级联追加到任务9/10后失败, blocked 无出口, 图永远到不了 memory_persist_node。
+        # blocked 时 tool_name 已被 collect 清空(""), 但保守起见仍显式判断: 仅当存在
+        # 未收集的工具结果时才有必要走 collect, 否则直接进入记忆持久化收尾。
+        if tool_name:
+            return "task_plan_collect_node"
+        return "memory_persist_node"
     return "memory_persist_node"
 
 

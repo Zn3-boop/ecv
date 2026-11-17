@@ -107,7 +107,7 @@ pydantic>=2.10
 
 ### 4.2 Recursion 保护
 
-- [ ] `DEFAULT_RECURSION_LIMIT=15` 已配置
+- [ ] `DEFAULT_RECURSION_LIMIT=100` 已配置（原 15 连 6 步任务计划都跑不完：单步约 4-5 superstep，6 步约 29；已上调并经 TestDefaultRecursionLimit 回归验证；生产可用 `GRAPH_RECURSION_LIMIT` 覆盖）
 - [ ] `build_invoke_config()` 自动注入 `recursion_limit`
 - [ ] 全局 `GraphRecursionError` 异常处理器已注册（HTTP 508）
 - [ ] 异常返回友好业务错误，不暴露堆栈

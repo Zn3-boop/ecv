@@ -50,5 +50,10 @@ sentence-transformers>=2.6,<3.0
 # accelerate>=0.27  # 模型加载加速
 # Pillow>=10.0  # 图片处理
 
+# YOLO 目标检测（可选，取消注释启用）
+# ultralytics>=8.3.0  # YOLOv8/v11 检测（自动安装 torch/opencv-python 依赖）
+# 说明：也可不安装 ultralytics，把 YOLO_MODEL 指向本地 .onnx 模型，
+#       服务会用已内置的 onnxruntime 推理（无需额外 pip 安装）。
+
 # 注意：PostgreSQL 驱动已移除，项目使用 SQLite（内置）
 # 如需 PostgreSQL：pip install psycopg2-binary>=2.9.9

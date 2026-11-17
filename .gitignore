@@ -5,6 +5,7 @@ local-whisper-stt/venv/
 
 # Models
 local-whisper-stt/models/
+apps/server/models/
 
 # Electron
 electron.zip

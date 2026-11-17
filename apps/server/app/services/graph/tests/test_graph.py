@@ -120,6 +120,23 @@ class TestRiskCheckNode:
         result = risk_check_node(state)
         assert result["approval_required"] is False
 
+    def test_cleanup_requires_approval(self):
+        from app.services.graph.checkers import risk_check_node
+        state = init_state("清理临时文件")
+        state["agent_input"] = {"action": "cleanup", "max_items": 100}
+        result = risk_check_node(state)
+        assert result["risk_level"] == "high"
+        assert result["approval_required"] is True
+        assert result["approval_status"] == "pending"
+
+    def test_scan_low_risk(self):
+        from app.services.graph.checkers import risk_check_node
+        state = init_state("扫描临时文件")
+        state["agent_input"] = {"action": "scan", "max_items": 50}
+        result = risk_check_node(state)
+        assert result["risk_level"] == "low"
+        assert result["approval_required"] is False
+
 
 class TestGuardPreCheckNode:
     def test_injection_sets_security_error(self):
@@ -138,6 +155,332 @@ class TestGuardPreCheckNode:
         state["tool_args"] = {"path": "WeChat.exe"}
         result = guard_pre_check_node(state)
         assert result == {}
+
+
+class TestGuardSSRF:
+    """SSRF 防护：URL 型参数/网络类工具禁止访问本地、内网、云元数据地址。"""
+
+    def test_network_request_localhost_blocked(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "network:request"
+        state["tool_args"] = {"url": "http://127.0.0.1:9000/execute", "method": "GET"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "SSRF" in result["last_error"]
+        assert result["error_type"] == ERROR_TYPE_SECURITY
+
+    def test_cloud_metadata_blocked(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "network:request"
+        state["tool_args"] = {"url": "http://169.254.169.254/latest/meta-data/", "method": "GET"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "SSRF" in result["last_error"]
+
+    def test_private_ip_blocked(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "network:request"
+        state["tool_args"] = {"url": "http://10.0.0.1/admin", "method": "GET"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "SSRF" in result["last_error"]
+
+    def test_local_domain_blocked(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "network:request"
+        state["tool_args"] = {"url": "http://metadata.google.internal/computeMetadata/v1/", "method": "GET"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "SSRF" in result["last_error"]
+
+    def test_public_url_with_query_passes(self):
+        """URL 查询参数中的 & 不应被误判为 shell 元字符。"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "network:request"
+        state["tool_args"] = {"url": "https://api.example.com/v1/search?q=hello&page=2", "method": "GET"}
+        result = guard_pre_check_node(state)
+        assert result == {}
+
+
+class TestGuardSSRFVariants:
+    """SSRF IP 变体绕过检测：十进制/hex/缩写 IP / IPv4-mapped IPv6。"""
+
+    def test_decimal_ip_blocked(self):
+        """2130706433 == 127.0.0.1"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "network:request"
+        state["tool_args"] = {"url": "http://2130706433/", "method": "GET"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "SSRF" in result["last_error"]
+
+    def test_hex_ip_blocked(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "network:request"
+        state["tool_args"] = {"url": "http://0x7f000001/", "method": "GET"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "SSRF" in result["last_error"]
+
+    def test_shortened_ip_blocked(self):
+        """127.1 == 127.0.0.1"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "network:request"
+        state["tool_args"] = {"url": "http://127.1/", "method": "GET"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "SSRF" in result["last_error"]
+
+    def test_hex_dotted_ip_blocked(self):
+        """0x7f.0.0.1 == 127.0.0.1"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "network:request"
+        state["tool_args"] = {"url": "http://0x7f.0.0.1/", "method": "GET"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "SSRF" in result["last_error"]
+
+    def test_ipv4_mapped_ipv6_blocked(self):
+        """[::ffff:127.0.0.1] 内嵌 127.0.0.1"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "network:request"
+        state["tool_args"] = {"url": "http://[::ffff:127.0.0.1]/", "method": "GET"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "SSRF" in result["last_error"]
+
+    def test_public_host_passes(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "network:request"
+        state["tool_args"] = {"url": "https://example.com/data?x=1&y=2", "method": "GET"}
+        result = guard_pre_check_node(state)
+        assert result == {}
+
+
+class TestGuardExecutorSSRFVariants:
+    """executor 层 _guard_pre_check 的 SSRF 变体（与 node 层镜像）。"""
+
+    def _run(self, tool, args):
+        from app.services.tools.executor import _guard_pre_check
+        return _guard_pre_check(tool, args)
+
+    def test_decimal_ip_blocked(self):
+        r = self._run("network:request", {"url": "http://2130706433/"})
+        assert r is not None and "SSRF" in r["error"]
+
+    def test_shortened_ip_blocked(self):
+        r = self._run("network:request", {"url": "http://127.1/"})
+        assert r is not None and "SSRF" in r["error"]
+
+    def test_ipv4_mapped_blocked(self):
+        r = self._run("network:request", {"url": "http://[::ffff:169.254.169.254]/"})
+        assert r is not None and "SSRF" in r["error"]
+
+    def test_public_passes(self):
+        r = self._run("network:request", {"url": "https://api.example.com/v1?q=a&page=1"})
+        assert r is None
+
+
+class TestGuardUrlArgMetacharScope:
+    """
+    URL 参数 shell 元字符豁免的边界（审查点：app:launch url 会进入 cmd /c start）。
+    仅 network:request / browser:execute 这类由 HTTP 客户端消费 URL 的工具豁免 &；
+    app:launch 的 url 保留元字符检查，防止命令注入。
+    """
+
+    def test_app_launch_url_ampersand_blocked(self):
+        """app:launch url 含 & 必须拦截（会进 cmd /c start，& 是命令分隔符）。"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "app:launch"
+        state["tool_args"] = {"path": "msedge.exe", "url": "https://evil.com/&calc.exe"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "shell元字符" in result["last_error"]
+        assert result["error_type"] == ERROR_TYPE_SECURITY
+
+    def test_app_launch_url_semicolon_blocked(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "app:launch"
+        state["tool_args"] = {"path": "msedge.exe", "url": "https://evil.com/;rm -rf /"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "shell元字符" in result["last_error"]
+
+    def test_executor_app_launch_url_ampersand_blocked(self):
+        from app.services.tools.executor import _guard_pre_check
+        result = _guard_pre_check("app:launch", {"path": "msedge.exe", "url": "https://evil.com/&calc.exe"})
+        assert result is not None
+        assert "shell元字符" in result["error"]
+
+    def test_network_request_url_ampersand_passes(self):
+        """network:request 由 HTTP 客户端消费 URL，& 是合法查询分隔符，豁免。"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "network:request"
+        state["tool_args"] = {"url": "https://api.example.com/search?q=hello&page=2", "method": "GET"}
+        result = guard_pre_check_node(state)
+        assert result == {}
+
+    def test_app_launch_url_plain_search_passes(self):
+        """app:launch 打开正常搜索 URL（不含元字符）应放行。"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "app:launch"
+        state["tool_args"] = {"path": "msedge.exe", "url": "https://www.baidu.com/s?wd=AI%E5%BA%94%E7%94%A8"}
+        result = guard_pre_check_node(state)
+        assert result == {}
+
+    def test_app_launch_file_url_passes(self):
+        """浏览器预览本地 HTML：file:/// 不属于 http/https，不受 SSRF 限制。"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "app:launch"
+        state["tool_args"] = {"path": "msedge.exe", "url": "file:///D:/AI_Generated/login-page/index.html"}
+        result = guard_pre_check_node(state)
+        assert result == {}
+
+
+class TestGuardUrlClassificationByValue:
+    """按值分类：值以 http(s):// 开头视为 URL（审查点：src=https://... 不能被误当路径）。"""
+
+    def test_src_http_url_not_treated_as_path(self):
+        """src=https://... 按 URL 分类：公网放行，不落入路径穿越/系统目录检查。"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"task": "生成网页", "src": "https://example.com/images/logo.png"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error") is None or "SSRF" not in result["last_error"]
+
+    def test_src_metadata_url_blocked(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"task": "生成网页", "src": "http://169.254.169.254/latest/meta-data/"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "SSRF" in result["last_error"]
+
+    def test_src_relative_path_traversal_still_blocked(self):
+        """src 传相对路径（非 URL 值）仍走路径检查。"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"task": "生成网页", "src": "../evil.png"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "路径穿越" in result["last_error"]
+
+
+class TestUrlEncodedTraversal:
+    """URL 编码路径穿越（%2e%2e 变体）检测。"""
+
+    def test_percent_encoded_traversal_blocked(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"task": "写周报", "output_path": "%2e%2e%2f%2e%2e%2fevil.txt"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "路径穿越" in result["last_error"]
+        assert result["error_type"] == ERROR_TYPE_SECURITY
+
+    def test_double_encoded_traversal_blocked(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"task": "写周报", "output_path": "..%2f..%2fevil.txt"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "路径穿越" in result["last_error"]
+
+    def test_flat_name_passes(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"task": "写周报", "output_path": "report.md"}
+        result = guard_pre_check_node(state)
+        assert result == {}
+
+
+class TestWriteSystemDir:
+    """写文件类工具禁止输出到系统目录（绝对路径直达 C:\\Windows\\...）。"""
+
+    def test_write_to_windows_blocked(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"task": "写脚本", "output_path": r"C:\Windows\System32\evil.py"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "系统目录" in result["last_error"]
+        assert result["error_type"] == ERROR_TYPE_SECURITY
+
+    def test_write_to_workspace_passes(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"task": "写脚本", "output_path": r"D:\workspace\out.py"}
+        result = guard_pre_check_node(state)
+        assert result == {}
+
+    def test_write_to_my_documents_passes(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"task": "写文档", "output_path": r"C:\Users\alice\Documents\report.md"}
+        result = guard_pre_check_node(state)
+        assert result == {}
+class TestApprovalRouting:
+    """审批路由固化：high 风险工具调用在不同 interrupt 配置下的行为（审查点 3）。
+
+    关键结论：interrupt_before_approval=False 时 approval_node 不中断，
+    但 approval_status 默认 pending → route_after_approval → clarification_node（不直接执行）。
+    """
+
+    def test_route_after_risk_required_goes_approval(self):
+        from app.services.graph.graph import route_after_risk
+        assert route_after_risk({"approval_required": True}) == "approval_node"
+
+    def test_route_after_risk_passes_goes_tool_search(self):
+        from app.services.graph.graph import route_after_risk
+        assert route_after_risk({"approval_required": False}) == "tool_search_node"
+
+    def test_approval_node_defaults_pending(self):
+        from app.services.graph.graph import approval_node
+        assert approval_node({}) == {"approval_status": "pending"}
+
+    def test_approval_node_keeps_explicit_decision(self):
+        from app.services.graph.graph import approval_node
+        assert approval_node({"approval_status": "ok"}) == {}
+        assert approval_node({"approval_status": "reject"}) == {}
+
+    def test_route_after_approval_ok_executes(self):
+        from app.services.graph.graph import route_after_approval
+        assert route_after_approval({"approval_status": "ok"}) == "tool_search_node"
+
+    def test_route_after_approval_reject_falls_back(self):
+        from app.services.graph.graph import route_after_approval
+        assert route_after_approval({"approval_status": "reject"}) == "error_fallback_node"
+
+    def test_route_after_approval_pending_clarifies_not_executes(self):
+        """interrupt=False 且未审批时：转 clarification_node，绝不直接执行工具。"""
+        from app.services.graph.graph import route_after_approval
+        assert route_after_approval({"approval_status": "pending"}) == "clarification_node"
+        assert route_after_approval({}) == "clarification_node"
 
 
 class TestValidationGate:
@@ -236,12 +579,80 @@ class TestBuildInvokeConfig:
         config = build_invoke_config(user_id="user_001", session_id="sess_abc", trace_id="trace_123")
         assert config["configurable"]["thread_id"] == "user_001_sess_abc"
         assert config["configurable"]["trace_id"] == "trace_123"
-        assert config["configurable"]["recursion_limit"] == 15
+        # ⚠️ LangGraph 只读顶层 recursion_limit（pregel/main.py: config["recursion_limit"]），
+        # 曾因只放 configurable 导致默认 10007 上限从未生效（见 TestBuildInvokeConfigLangGraphReads）。
+        # ⚠️ 默认值已从 15 上调到 100（见 DEFAULT_RECURSION_LIMIT）：15 连 6 步任务计划
+        # 都跑不完（单步约4-5 superstep，6步约29），生产多步任务曾因 planner 自环烧穿 15。
+        assert config["recursion_limit"] == 100
+        assert config["configurable"]["recursion_limit"] == 100
 
     def test_custom_recursion_limit(self):
         from app.services.graph.graph import build_invoke_config
         config = build_invoke_config("u", "s", trace_id="", recursion_limit=20)
+        assert config["recursion_limit"] == 20
         assert config["configurable"]["recursion_limit"] == 20
+
+
+class TestBuildInvokeConfigLangGraphReads:
+    """LangGraph 真实读取递归上限的端到端验证（防止"key 存在但从未生效"回归）。"""
+
+    def test_top_level_recursion_limit_limits_loop(self):
+        from langgraph.graph import StateGraph, START, END
+        from typing import TypedDict
+        from app.services.graph.graph import build_invoke_config
+
+        class _S(TypedDict):
+            n: int
+
+        def _incr(s):
+            return {"n": s["n"] + 1}
+
+        def _route(s):
+            return "loop" if s["n"] < 10**9 else END
+
+        g = StateGraph(_S)
+        g.add_node("loop", _incr)
+        g.add_edge(START, "loop")
+        g.add_conditional_edges("loop", _route, {"loop": "loop", END: END})
+        app = g.compile()
+
+        cfg = build_invoke_config("u", "s", recursion_limit=5)
+        try:
+            app.invoke({"n": 0}, config=cfg)
+            raise AssertionError("期望 GraphRecursionError（recursion_limit=5 应截断循环），但图跑完了")
+        except Exception as e:
+            # langgraph 实际读取到 5 → 证明顶层 recursion_limit 生效
+            assert type(e).__name__ == "GraphRecursionError", str(e)[:200]
+            assert "5" in str(e), str(e)[:200]
+
+    def test_no_recursion_limit_barely_runs(self):
+        """对照：不传 recursion_limit 时（也走 build_invoke_config 默认值）同样被顶层值约束。"""
+        from langgraph.graph import StateGraph, START, END
+        from typing import TypedDict
+        from app.services.graph.graph import build_invoke_config, DEFAULT_RECURSION_LIMIT
+
+        class _S(TypedDict):
+            n: int
+
+        def _incr(s):
+            return {"n": s["n"] + 1}
+
+        def _route(s):
+            return "loop" if s["n"] < 10**9 else END
+
+        g = StateGraph(_S)
+        g.add_node("loop", _incr)
+        g.add_edge(START, "loop")
+        g.add_conditional_edges("loop", _route, {"loop": "loop", END: END})
+        app = g.compile()
+
+        try:
+            app.invoke({"n": 0}, config=build_invoke_config("u", "s"))
+            raise AssertionError("期望 GraphRecursionError（默认限制应截断死循环）")
+        except Exception as e:
+            assert type(e).__name__ == "GraphRecursionError", str(e)[:200]
+            # ⚠️ 动态引用常量而非硬编码 15/100：默认可调，断言不得再漂移
+            assert str(e).startswith(f"Recursion limit of {DEFAULT_RECURSION_LIMIT}"), str(e)[:200]
 
 
 class TestCheckpointerFactory:
