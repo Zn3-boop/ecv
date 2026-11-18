@@ -3,6 +3,70 @@
 基准：当前工作区（非 HEAD）。v4 从提交工作区起步，完成第 0/4/5/6 条。
 铁律约束：不修改任何现有测试断言；只允许新增测试；结论必须带证据。
 
+# FIX_ORDER v7 收口记录（分支 fix/graph-termination）
+
+基准：`8ae05ca`（v6 收口提交后，工作区仅剩 requirements 两个文件未提交改动 + freeze_snapshot.txt untracked）。
+
+## 本轮完成
+
+- **P1 ✅ remedy_count 全局计数 → 单链计数（带测试）**
+  - 改 `app/services/graph/nodes.py` 两处失败路径（现 1680 / 1719 行）：
+    `remedy_count = sum(1 for x in items if x.get("is_remedy", False))`（全图累计）
+    → `remedy_count = sum(1 for x in items if x.get("remedy_for") == current_idx)`（按补救链溯源）。
+  - 旧缺陷：3 条互不相干的补救链共用同一个 `MAX_REMEDY_STEPS` 额度；任务A补救2次+任务B补救1次后全局计数=3，
+    任务C（自己链上 0 条补救）拿不到补救被误标 failed。现在每条失败链独立拥有 3 次额度。
+  - 新增验收 `TestRemedyCountPerChain`（test_e2e_dynamic_planning.py 1413 行起，3 用例）：
+    - `test_other_chains_budget_does_not_block_this_chain`：其他链额度已满不影响本链补救（核心修复点）
+    - `test_same_chain_budget_still_capped`：单链自身额度仍封顶（防无限补救）
+    - `test_remedy_step_failure_does_not_block_other_chain`：补救步骤自身失败不级联、也不影响其他链
+  - 验收命令：`python -m pytest ...::TestRemedyCountPerChain -q` → `3 passed in 0.26s`
+  - 回归：`test_e2e_dynamic_planning.py` → `44 passed, 8 skipped`（41 基线 + 3 新增）；`test_graph.py` → `142 passed`。
+
+- **全量回归（P1 之后，真实数字）：**
+  `python -m pytest -q -p no:randomly --ignore=test_delete_360.py --ignore=test_store_360.py --ignore=test_features.py -rX`
+  输出原文：`532 passed, 12 skipped, 1 warning in 287.82s` —— **0 failed**，比 v6 基线 529 多 3（即 P1 新增用例）。
+
+- **v7 清 venv 验证（verify venv，Python 3.13.2，按修订后 requirements(-dev) 全新安装）**
+  - 首跑（未补 matplotlib）：`4 failed, 524 passed, 13 skipped` —— 4 failed 全部是 `TestMatplotlibDraw`
+    （`ModuleNotFoundError: No module named 'matplotlib'`）。
+  - 根因定案：matplotlib 是**纯测试依赖**（产品代码 0 引用；`algo:plot` 在 tool_registry 注册 400 行但在
+    executor.py 无实现），主 venv 有（3.11.2）但 requirements 未声明 → 干净环境复装后绘图测试崩。
+  - 修复：`requirements-dev.txt` 加 `matplotlib>=3.8,<4.0`（test-only，注释注明）。
+  - 复跑：`529 passed, 12 skipped in 418.97s` —— **与主 venv 完全一致（529/12 对齐）**。`pip check` 两环境均
+    `No broken requirements found`。
+  - verify venv 为一次性验证工具，确认对齐后**删除**，不入任何基准描述。
+
+- **pytest.ini 加 `asyncio_default_fixture_loop_scope = function`**（独立 test(ini) commit）
+  - pytest-asyncio 1.5.0（verify 环境实装）对未设置该选项发 `PytestDeprecationWarning`，未来默认将改为
+    function scope。主 venv（1.4.0）无警告、verify（1.5.0）有 —— 版本驱动的真实问题。
+  - conftest.py 无任何自定义 fixture（仅环境变量 + 插件注册），设 function 安全不破坏现有用例。
+
+- **ollama 声明定案（grep 证据，非猜测）**：`app/services/fastbrain/fastbrain.py:96` 为
+  `try: import ollama`（惰性加载，缺失降级）→ 可选依赖声明**保留**，加 `<1.0` 上界对齐
+  `>=min,<next-major` 风格；主 venv 未装属预期（FAST_BRAIN_ENABLED 默认 false）。
+
+- **`test_graph.py` 141 vs 142 澄清（裁决 XPASS 假设被实测推翻）**：
+  - 实测三重一致：`--collect-only` = 142 tests；`-q` = 142 passed；`-v` 全部 PASSED 且 `-rX` 无 XPASS 段。
+  - v6 账上「141 PASSED」是记账误差（v6 到当前 test_graph.py 未被修改，git log --follow 仅 91d8ce5/7dd5776），
+    非 XPASS 混入；142 为权威口径，v6 记录更正。
+
+## 提交拆分
+
+- `test(ini)`：pytest.ini（asyncio 显式配置）
+- `chore(req)`：requirements.txt + requirements-dev.txt（补 matplotlib、ollama 上界、注释/结尾换行收尾）
+- `fix(graph)`：nodes.py + test_e2e_dynamic_planning.py（P1 单链计数 + 3 测试）
+- `docs(status)`：本文件
+
+## 清场
+
+- `freeze_snapshot.txt`：UTF-16 LE 临时验证产物（FF FE BOM），verify 使命完成，按裁决「验证完删」删除，不转码入库。
+- `.venv-verify/`：验证完成，删除。
+
+## 禁做清单（延续 v6）
+
+- **Cline 禁止 `git add` 任何含 API Key 的文件**（智谱 `1eb8a4d2…`、中转 `bo-m2CtI…`；用户新提供的
+  `sk-KKeyMXQO…` 用于 P3 联调，同样禁止入库）。本地脚本含 key 已在 `.gitignore` 的 `!!` 列表中未被追踪。
+
 # FIX_ORDER v6 收口记录（分支 fix/graph-termination，工作区 → 提交）
 
 基准：`c1fdf8d`（v5 联调记录提交后，工作区仅剩 `test_response_cleaning.py` 未提交改动）。
