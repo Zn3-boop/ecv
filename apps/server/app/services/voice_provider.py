@@ -446,4 +446,99 @@ class VoiceProvider:
         }
 
 
+    def transcribe_video(self, video_path: str, language: str | None = None) -> dict[str, Any]:
+        """
+        P2: 视频抽音轨 + faster_whisper 转写出带时间戳的字幕文本（不依赖 5051 独立服务）。
+
+        流程:
+          ffmpeg -vn -acodec pcm_s16le -ar 16000 -ac 1 抽音轨 → 临时 wav
+          → faster_whisper model.transcribe(wav, vad_filter=True)
+          → 汇总 {text, segments:[{start,end,text}], duration, model}
+
+        幂等/降级: 视频不存在/解码失败/模型不可用 → 返回含 error 的结构化 dict（不抛异常）。
+        复用: self._load_local_whisper_model（进程内加载 fastest-whisper，与 provider 配置无关）。
+        """
+        import subprocess
+
+        if not video_path or not os.path.exists(video_path):
+            return {
+                "ok": False,
+                "error": "video_not_found",
+                "message": f"视频文件不存在或路径为空: {video_path!r}",
+                "video_path": video_path,
+            }
+
+        wav_path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as outfile:
+                wav_path = outfile.name
+
+            # 1) ffmpeg 抽音轨: 去掉视频流, 16kHz 单声道 pcm_s16le
+            result = subprocess.run(
+                [
+                    "ffmpeg", "-y", "-i", video_path,
+                    "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
+                    wav_path,
+                ],
+                capture_output=True, timeout=120,
+            )
+            if result.returncode != 0:
+                return {
+                    "ok": False,
+                    "error": "audio_extract_failed",
+                    "message": f"ffmpeg 抽音轨失败: {result.stderr.decode('utf-8', 'ignore')[:300]}",
+                    "video_path": video_path,
+                }
+
+            # 2) faster_whisper 转写（进程内加载, 不依赖 5051）
+            model = self._load_local_whisper_model()
+            lang = (language or self.local_whisper_language or "zh").strip() or "zh"
+            segments_iter, info = model.transcribe(
+                wav_path,
+                language=lang,
+                vad_filter=True,
+                beam_size=5,
+            )
+            segments: list[dict[str, Any]] = []
+            texts: list[str] = []
+            for seg in segments_iter:
+                seg_text = (seg.text or "").strip()
+                if not seg_text:
+                    continue
+                texts.append(seg_text)
+                segments.append({
+                    "start": round(float(seg.start), 2),
+                    "end": round(float(seg.end), 2),
+                    "text": seg_text,
+                })
+
+            duration = float(getattr(info, "duration", 0.0) or 0.0)
+            transcript = " ".join(texts).strip()
+            self._clear_error()
+            return {
+                "ok": True,
+                "text": transcript,
+                "segments": segments,
+                "duration": round(duration, 2),
+                "language": getattr(info, "language", lang),
+                "model": self.local_whisper_model_size,
+                "video_path": video_path,
+                "segment_count": len(segments),
+            }
+        except Exception as exc:
+            self._remember_error(str(exc), stage="stt")
+            return {
+                "ok": False,
+                "error": "transcribe_failed",
+                "message": f"视频转写失败: {exc}",
+                "video_path": video_path,
+            }
+        finally:
+            if wav_path and os.path.exists(wav_path):
+                try:
+                    os.unlink(wav_path)
+                except OSError:
+                    pass
+
+
 voice_provider = VoiceProvider()

@@ -95,6 +95,9 @@ jev_lite/
 # Runtime SQLite DB (local test data)
 apps/server/data/agent.db
 
+# Runtime output artifacts (P2/P5 live-sample verification results)
+apps/server/output/
+
 
 # Project docs (kept local only, not uploaded)
 docs/

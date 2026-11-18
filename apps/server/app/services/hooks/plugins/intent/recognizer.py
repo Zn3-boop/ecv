@@ -84,7 +84,9 @@ class RuleBasedIntentRecognizer(IntentRecognizer):
         IntentType.QUERY: ["怎么", "如何", "什么是", "查询", "查找", "搜索", "how", "what", "where", "find", "search"],
         IntentType.ANALYZE: ["分析", "对比", "统计", "趋势", "analyze", "compare", "statistics", "trend"],
         IntentType.DIAGNOSE: ["诊断", "排查", "为什么", "报错", "失败", "diagnose", "debug", "why", "error"],
-        IntentType.GENERATE: ["生成", "创建", "写", "帮我写", "generate", "create", "write", "make"],
+        IntentType.GENERATE: ["生成", "创建", "写", "帮我写", "generate", "create", "write", "make",
+                               # P2 视频→字幕: 用户说「总结视频/提炼台词/转写视频」也是生成类产出
+                               "总结视频", "提炼台词", "转写视频", "视频字幕", "生成字幕", "视频总结"],
         IntentType.MODIFY: ["修改", "更新", "替换", "改", "modify", "update", "change", "edit", "fix"],
         IntentType.MONITOR: ["监控", "盯", "跟踪", "关注", "monitor", "watch", "track", "observe"],
         IntentType.NAVIGATE: ["打开", "跳转", "去", "进入", "open", "go", "navigate", "visit"],

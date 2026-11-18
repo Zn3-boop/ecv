@@ -502,7 +502,7 @@ def guard_pre_check_node(state: AgentState) -> dict:
 
 
 _FILE_PRODUCING_TOOLS = ("content:generate", "image:screenshot", "algo:plot", "ide:launch")
-_TEXT_PRODUCING_TOOLS = ("image:ocr", "image:understand", "algo:calculate")
+_TEXT_PRODUCING_TOOLS = ("image:ocr", "image:understand", "algo:calculate", "video:transcribe")
 
 
 def task_completion_verifier(state: AgentState) -> dict[str, Any]:

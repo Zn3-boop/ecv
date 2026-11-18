@@ -5,6 +5,7 @@ import hashlib
 import logging
 import os
 import random
+import re
 import time
 from typing import Any
 
@@ -154,6 +155,10 @@ async def _mock_route_via_llm(raw_query: str) -> tuple[str, dict[str, Any], floa
         return "rag_retrieve_node", {"query": raw_query}, 0.85
     elif "搜索" in q or "查一下" in q or "百度" in q:
         return "browser_agent_node", {"action": "search", "query": raw_query}, 0.85
+    elif "视频" in q or "提炼台词" in q or "字幕" in q or "转写" in q:
+        # P2 视频→字幕: mock 路由需能识别视频转写意图, 否则 low-confidence 直落 clarification。
+        # 真实模式由 LLM 路由(route_via_llm_real)判定; 此分支保证 mock/测试路径可达 planning。
+        return "planning_node", {"task": raw_query}, 0.90
     elif "安装" in q or "卸载" in q or "应用商店" in q:
         return "store_agent_node", {"action": "search", "query": raw_query}, 0.85
     elif "生成" in q or "写" in q or "创建项目" in q or "写代码" in q:
@@ -1542,6 +1547,17 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                 need_image = any(k in desc_lower or k in output_lower for k in (
                     "截图", "截屏", "screenshot",
                 ))
+                # P2: 视频转写关键词兜底 —— 「总结视频/提炼台词/看这个视频/视频字幕」等
+                # 视频语义是最确定的动词(不会误伤文档/绘图), 放在 need_image 之后、
+                # rag/filegen 之前。触发 video:transcribe 把字幕文本注入 agent_result,
+                # 供下游 content:generate 落盘 (v7.5 视频→字幕→总结→Word 纵向通路)。
+                video_verbs = (
+                    "总结视频", "提炼台词", "视频说了", "视频讲了", "视频内容",
+                    "视频字幕", "看这个视频", "转写视频", "视频讲", "视频说什么", "视频在说什么",
+                )
+                need_video_transcribe = any(
+                    k in desc_lower or k in output_lower for k in video_verbs
+                )
                 # P4: rag_retrieve 关键词兜底 —— planner 未显式声明工具时, 步骤描述含检索语义
                 # (检索/查询/搜索/查找 + 知识库/RAG/资料/数据) 仍触发真实 RAG 检索;
                 # 排除「检索到/检索的/检索所得」等引用前序检索结果的写作步骤, 防止重复检索。
@@ -1580,6 +1596,27 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                     tool_args_triggered = {"region": "", "output_path": ""}
                     tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
                     history_log.append(f"tool_trigger: 任务{next_idx}触发image:screenshot")
+                elif need_video_transcribe:
+                    tool_name_triggered = "video:transcribe"
+                    # P2: 从描述/预期产出/raw_query 中提取本地视频路径(.mp4/.mov/.avi/.mkv/.webm 等)。
+                    # 显式 tool_name 路径已在上方处理, 这里仅关键词兜底; 提取不到路径时
+                    # 传空串, executor 返回明确错误(hint 提示注入 video_path)。
+                    _video_path = ""
+                    _path_re = re.compile(
+                        r"[A-Za-z]:[\\/][^\s\"'，。]{0,200}?\.(?:mp4|mov|avi|mkv|webm|flv|wmv|m4v|mpeg|mpg)",
+                        re.IGNORECASE,
+                    )
+                    for _src in (desc_lower, output_lower, raw_query or ""):
+                        _m = _path_re.search(_src)
+                        if _m:
+                            _video_path = _m.group(0)
+                            break
+                    tool_args_triggered = {"video_path": _video_path, "language": "zh"}
+                    tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
+                    history_log.append(
+                        f"tool_trigger: 任务{next_idx}触发video:transcribe, "
+                        f"video_path={'提取到' if _video_path else '未提取到(executor会提示)'}"
+                    )
                 elif need_rag:
                     tool_name_triggered = "rag_retrieve"
                     tool_args_triggered = {"query": raw_query, "top_k": 5}

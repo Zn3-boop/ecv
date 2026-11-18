@@ -1144,6 +1144,70 @@ async def _guard_dispatch_tool_call(
     return None
 
 
+async def _exec_video_transcribe(args: dict[str, Any]) -> dict[str, Any]:
+    """P2: video:transcribe 服务端实现 —— 视频抽音轨 + faster_whisper 转写出带时间戳字幕。
+
+    此前「视频→文本」无运行时管线（/yolo/detect-video 只做目标检测计数，VLM 只支持单图）。
+    本分支复用 voice_provider.transcribe_video（进程内加载 faster-whisper，
+    不依赖 Electron 9000，也不依赖独立 STT 5051 服务）。返回结构化
+    {ok, text, segments:[{start,end,text}], duration, language, model}。
+
+    参数:
+      video_path: 本地视频文件绝对路径（mp4/mov/avi/mkv/webm 等）
+      language:   可选，字幕语言（默认 zh）
+    """
+    import asyncio as _asyncio
+
+    video_path = str(args.get("video_path") or "").strip()
+    language = str(args.get("language") or "").strip() or None
+
+    if not video_path:
+        return _wrap_raw_result({
+            "ok": False,
+            "error": "video:transcribe 需要 video_path 参数(本地视频文件路径)",
+            "hint": "graph 工具触发链应把视频路径注入 tool_args['video_path']",
+        }, tool_name="video:transcribe")
+
+    if not os.path.exists(video_path):
+        return _wrap_raw_result({
+            "ok": False,
+            "error": f"视频文件不存在: {video_path}",
+            "video_path": video_path,
+        }, tool_name="video:transcribe")
+
+    try:
+        from app.services.voice_provider import voice_provider
+        result = await _asyncio.to_thread(voice_provider.transcribe_video, video_path, language)
+    except Exception as exc:
+        logger.warning(f"video:transcribe 执行失败: {exc}")
+        return _wrap_raw_result({
+            "ok": False,
+            "error": f"视频转写失败: {exc}",
+            "video_path": video_path,
+        }, tool_name="video:transcribe")
+
+    ok = bool(result.get("ok"))
+    segs = result.get("segments", [])
+    text = str(result.get("text", "") or "").strip()
+    summary_txt = (
+        f"视频转写完成: {result.get('segment_count', len(segs))} 段, "
+        f"时长 {result.get('duration', 0.0)}s, 共 {len(text)} 字符"
+        if ok else f"视频转写失败: {result.get('message') or result.get('error')}"
+    )
+    return _wrap_raw_result({
+        "ok": ok,
+        "text": text,
+        "segments": segs,
+        "duration": result.get("duration", 0.0),
+        "language": result.get("language", ""),
+        "model": result.get("model", ""),
+        "video_path": video_path,
+        "segment_count": result.get("segment_count", len(segs)),
+        "summary": summary_txt,
+        "error": "" if ok else (result.get("error") or "transcribe_failed"),
+    }, tool_name="video:transcribe")
+
+
 async def _execute_single_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
     # ===== 0. Schema名称 → ActionExecutor名称 映射 =====
     original_name = name
@@ -1182,6 +1246,14 @@ async def _execute_single_tool(name: str, args: dict[str, Any]) -> dict[str, Any
     # ===== 0-ocr. ocr_screen 服务端OCR识别（不经过 Electron）=====
     if name == "ocr_screen":
         return await _exec_ocr_screen(args)
+
+    # ===== 0-video. video:transcribe 服务端视频转写（不经过 Electron / 5051）=====
+    # P2: 「视频→字幕」此前无运行时管线 — /yolo/detect-video 只做目标检测计数,
+    #     VLM 只支持单图 describe_image。现复用 voice_provider.transcribe_video
+    #     (进程内 faster-whisper + ffmpeg 抽音轨), 输出带时间戳字幕文本,
+    #     供后续 LLM 总结 + content:generate Word 落盘。
+    if name == "video:transcribe":
+        return await _exec_video_transcribe(args)
 
     # ===== 0-content. content:generate 服务端通用内容落地（不经过 Electron）=====
     # P5: 此前 content:generate 无服务端分支 → 走 Electron(9000), Electron 未启动

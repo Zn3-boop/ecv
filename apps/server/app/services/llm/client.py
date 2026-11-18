@@ -121,7 +121,9 @@ async def llm_parse_with_retry(
                     else:
                         resp = await coro
                     msg = resp.choices[0].message
-                    last_raw = msg.model_dump()
+                    # 规避 beta.parse 消息对象 model_dump 触发的 Pydantic serializer warnings
+                    # （OpenAI SDK 会给 message 附加 adapter 元数据，字段类型与用户模型不符）
+                    last_raw = msg.model_dump(exclude={"parsed"})
                     if msg.parsed is not None:
                         return msg.parsed, last_raw
                     if use_structured_output == "true":

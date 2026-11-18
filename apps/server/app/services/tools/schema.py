@@ -190,6 +190,21 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "video:transcribe",
+            "description": "视频转写：抽取视频音轨并用 faster_whisper 生成带时间戳的字幕文本（本地 Whisper，无需联网）。video_path 为本地视频文件绝对路径。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "video_path": {"type": "string", "description": "本地视频文件路径（mp4/mov/avi/mkv/webm 等）"},
+                    "language": {"type": "string", "description": "字幕语言（可选，默认 zh）"}
+                },
+                "required": ["video_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "browser:search",
             "description": "在浏览器中搜索关键词。自动选择百度（中文）或Google（英文）。",
             "parameters": {

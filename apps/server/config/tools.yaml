@@ -147,6 +147,18 @@ tool_list:
     alwaysLoad: false
     defer_loading: true
 
+  - name: "video:transcribe"
+    description: "视频转写：抽取视频音轨并用 faster_whisper 生成带时间戳的字幕文本（本地 Whisper，无需联网）"
+    input_schema:
+      type: object
+      properties:
+        video_path:
+          type: string
+        language:
+          type: string
+    alwaysLoad: false
+    defer_loading: true
+
   - name: "ide:launch"
     description: "通过IDE创建项目"
     input_schema:

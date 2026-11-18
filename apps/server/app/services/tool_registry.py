@@ -273,6 +273,26 @@ class ToolRegistry:
                 cannot_do="不能以管理员权限启动、不能启动系统关键服务",
             )
         )
+        self.register(
+            ToolDefinition(
+                name="video:transcribe",
+                description="视频转写：抽取视频音轨并用 faster_whisper 生成带时间戳的字幕文本（本地 Whisper，无需联网）",
+                category=ToolCategory.SYSTEM,
+                command_type="read",
+                risk="low",
+                requires_confirmation=False,
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "video_path": {"type": "string", "description": "本地视频文件路径（mp4/mov/avi/mkv/webm 等）"},
+                        "language": {"type": "string", "description": "字幕语言（可选，默认 zh）"},
+                    },
+                    "required": ["video_path"],
+                },
+                examples=["总结这段视频", "提取这个视频的字幕", "视频里说了什么"],
+                cannot_do="不能理解视频画面语义（仅转写音轨文本）；如需画面理解请配合 VLM",
+            )
+        )
         # 添加 content:generate 工具
         self.register(
             ToolDefinition(
