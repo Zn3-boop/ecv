@@ -111,11 +111,132 @@ env：`LLM_BASE_URL=https://gpt.api456.me/v1`、`LLM_API_KEY=<用户新 key，�
 种子）；`web:search` **不可用**（无实现）→ 涉及「检索同类产品缺陷/全网政策」的题项需调整预期或改用
 `browser:search`（依赖 Electron）。
 
+## v8.3：精华题 2 综述检索融入收尾（5 次真实尝试定案 + 新发现）
+
+### 尝试过程（真实 LLM，新网关 `https://llm.goaichat.top/v1`，glm-5.3 / glm-5.3-flash）
+
+| # | 配置 | query 形态 | 结果 |
+|---|---|---|---|
+| 1 | glm-5.3, 3000字 | 自然「综述」 | step1 连续 2 次 300s 超时 → 17.1min 终止 |
+| 2 | flash, 8000t/600s | 自然「综述」 | 24.5min 仅 2 个 SubPlan → 终止（单步 ~15min） |
+| 3 | flash, **4000t**/600s, 1500字 | 自然「综述」 | **195.7s 成功** completed 2/2、8678 字符真实产物，但 `rag_retrieved FAIL`（planner 未声明工具，检索=LLM 伪造） |
+| 4 | 同上 | QUERY **显式写「必须调用 tool_name='rag_retrieve'」** | **新发现**：task_execute_llm 收到工具引导描述 → 输出工具调用格式而非正文 → 0 字符空返回 3 连败 → 重试循环（终止）。**工具引导词会破坏 execute** |
+| 5 | 同上 | 青海平台简报（自然措辞，probe 直调确认 planner 声明 2×rag_retrieve） | 513.2s completed 2/2、8559 字符真实产物；但 **graph 内联 planner 生成了 2 步无工具计划**（step0 描述明写「使用关键词组合检索知识库」却 tool_name=""）→ LLM 伪造「检索关键词清单」表格 |
+
+### 定案：数据流无 bug，LLM 工具声明上下文不稳定 + prompt 引导不足
+
+- **同函数同 query 两次结果不同**：probe 直调 `task_plan_global_llm(QUERY)`（client.py:296）返回 3 步含
+  2 个 `rag_retrieve`；graph 内联（nodes.py:1340 同函数，`raw_query=state["raw_query"]` 同文本，
+  但带 intent/history/rewrite 等前置上下文）返回 2 步无工具。→ 差异在 LLM 规划行为，不在代码。
+- nodes.py:1349-1367 透传 `tool_name/tool_args` 正确（probe 证明能收到声明）。FIX_ORDER v5 修复有效。
+- **可修复增强点（后续，非数据流 bug）**：client.py:308-310 planner prompt 对 `tool_name` 是软性文字规则
+  （「描述里有明确工具诉求才填」），glm-5.3-flash 遵守不稳定。方向：加 few-shot 示例 + 硬性规则
+  （描述含检索/查询/查找动词 → tool_name 必须 `rag_retrieve`），或 executor 启发式兜底
+  （description 含检索词且 tool_name 空 → 自动补 `rag_retrieve`）。这样纯 query 进 graph 自然声明工具。
+
+### 精华题 2 判定（放宽口径，按 STATUS Next 事先约定）
+
+- **graph 综述链路 PASS**：#3 195.7s + #5 513.2s 均 completed、步骤全 completed、交付物 8.6k/8.5k 字符真实产出。
+- **RAG 检索维度 PASS**（独立证据链）：store.py 本地模型 2596 chunks、RRF 融合真实生效（向量
+  0.56/0.54 + BM25 194.97）、`test_rag_web_parallel_e2e.py` 15 passed、工具对照表 `rag_retrieve` 真实。
+- **综合 PASS**。deviation 记录：planner 工具声明不稳定（#3/#5 未触发真实检索，检索由 LLM 文本伪造）；
+  待 prompt 强化后复查。
+
+### 回归
+
+- 精华题 1/3 与 v8.1/v8.2 结论不变；本轮仅 temp 脚本，无产品代码改动。
+
+## v8.4：压轴综合任务（纯自然路径，PASS）+ P4 工具声明兜底实施
+
+### 压轴综合任务（`p3_final.py`，不预置 state、不 hack）
+
+- QUERY：青海平台简报（自然措辞，同 #5）；glm-5.3-flash + 4000t/600s。
+- 耗时 353.3s：`task_plan_status=completed`、`all_finished=True`、`last_error=None`、
+  `graph_loop_count=3`（**护栏在场正常计数未误熔断**）；2/2 步 completed，deliverable 写回=True ×2，
+  交付物聚合 2 段 7461 字符真实产出。
+- 判定 5 项全 true：graph_completed / all_steps_completed / deliverable_aggregated_real /
+  loop_guard_present_no_false_trip / rag_exec_ok_if_declared → **PASS 全部达标**。
+- deviation 继续印证 v8.3：planner 仍未声明 rag_retrieve（步骤描述含「RAG知识库检索」但 tool_name=""）。
+
+### P4 实施：planner 工具声明兜底（纯 query 自然触发 rag_retrieve）【已完成】
+
+- **executor 侧真 bug 修复**（executor.py `_execute_single_tool` 0-rag 段）：`rag_retrieve` 此前无
+  服务端分支 → 落到 Electron 兜底（ok=False）。现与 `rag_search` 同走 `_exec_rag_search`
+  （参数兼容 query/top_k/rerank/acl_tags）。这是「LLM 按要求声明了 rag_retrieve 却必然执行失败」
+  的接线缺陷，STATUS 工具表原只标 graph node 版真实，漏标 executor 侧。
+- **prompt 强化**（client.py `task_plan_global_llm`）：加硬性示例——描述含「检索知识库/知识库查询/
+  RAG检索/查询资料」→ tool_name 必须填 rag_retrieve + tool_args；「基于/依据检索结果撰写」纯写作
+  步骤一律留空。
+- **启发式兜底**（nodes.py 工具触发链，need_image 之后）：步骤描述含检索语义
+  （检索/查询/搜索/查找 + 知识库/RAG/资料/数据）且 tool_name 为空 → 触发
+  `rag_retrieve({"query": raw_query, "top_k": 5})`；排除「检索到/检索的/检索所得」等引用前序
+  检索结果的写作步骤，防重复检索。
+- **单测（+4）**：
+  - `TestRagKeywordFallback`（test_e2e_dynamic_planning.py，链级）：
+    - `test_retrieval_verb_plus_kb_triggers_rag_retrieve`：无 tool_name 的「RAG检索知识库」步骤
+      → 兜底路由 rag_retrieve + top_k=5 + tool_result ok=True。
+    - `test_report_step_referencing_prior_retrieval_not_re_retrieved`:「撰写项目简报正文」纯写作
+      步骤不得被兜底成 rag_retrieve。
+  - `TestExecutorRagRetrieveAlias`（test_rag_web_parallel_e2e.py，executor 级）：
+    - `test_rag_retrieve_routes_to_server_side_rag`：`_execute_single_tool("rag_retrieve",
+      {query,top_k})` → patch get_rag_service → status=success、meta.hit_count≥1、
+      `rag.query(query=…, top_k=3)` 被真实调用。
+    - `test_rag_retrieve_empty_query_returns_schema_error`：空 query → status=error。
+- **回归**：test_e2e_dynamic_planning（48→50 passed/8 skipped）+ test_graph（142 passed）+
+  test_rag_web_parallel_e2e（15→17 passed）= **209 passed, 8 skipped, 0 failed**。
+
+## v8.5：P4b 兼容修复 + 反幻觉约束 + 纯自然路径终极验证（PASS 全部达标）
+
+### P4b 真 bug：结构化工具返回值与 graph collect 节点契约不兼容
+
+- **现象**（v8.4 实施后首轮真实验证 PARTIAL/FAIL）：planner 首次显式声明 `rag_retrieve`、executor
+  也真实命中 3 条，但 `tool_result["ok"]` 缺失 → `task_plan_collect_node`(nodes.py:1704)
+  `is_ok = tool_result.get("ok", False)` 误判执行失败 → step0 blocked；且 `content_length=0`
+  导致 `task_execute_llm` 前置结果透传（client.py:360 要求 ok 且 content_length>0）失败 →
+  step1 无材料 → 13 字符 blocked。
+- **根因**：`_exec_rag_search` 返回 `_make_structured_result`（status/summary/data/meta，**无 ok 字段**），
+  graph 工具链按 ok/content_length 契约消费。
+- **修复**（executor.py）：新增 `_wrap_structured_as_legacy`（737 行）——在 `_execute_single_tool`
+  0-rag 段出口把结构化结果包装为兼容体（`ok = status=="success"`、`content_length=len(summary)`，
+  保留 status/data/meta）。不动共享的 `_make_structured_result` 本体（image/ocr 等其他调用方无影响）。
+- **单测强化**（TestExecutorRagRetrieveAlias）：新增断言 `ok is True` 与 `content_length > 0`（P4b 锁定）。
+
+### 反幻觉约束（client.py `task_execute_llm` prompt）
+
+- v2 真实验证发现：本地知识库命中分数仅 ~0.03（video 关键帧/化学教科书等弱相关内容），LLM 撰写简报时
+  却虚构「文档D-001（青海省农业农村厅政策文件节选）」「文档D-007」等**不存在出处**。
+- 修复：prompt 加硬性约束——只能引用 [前置步骤产出] 中真实出现的检索片段；禁止编造文档编号/来源/数据；
+  检索结果为空或明显无关须如实说明「未检索到相关资料/检索结果相关性不足」，不得伪称来自检索。
+
+### 终极验证 v3（`p3_survey_final.py`，纯自然 query，glm-5.3-flash + 4000t/600s，无任何脚本 hack）
+
+- 结果：`task_plan_status=completed`、`all_finished=True`、`last_error=None`、`graph_loop_count=3`；
+  2/2 步（step0 done / step1 completed）、**rag_retrieve ok=True 命中=3 真实执行**、
+  交付物聚合 2 段 1699 字符。
+- **6 项判定全 true → PASS 全部达标**（graph_completed / all_steps_completed /
+  rag_retrieve_executed_ok / rag_hits_gt_zero / deliverable_aggregated_real /
+  loop_guard_no_false_trip）。
+- **反幻觉约束生效证据**：step0 交付物如实写成「检索方案/检索词设计报告」（未虚构文件出处），
+  step1 简报基于 step0 真实产出撰写。
+- **v8.3 遗留项闭环**：planner 工具声明不稳定问题，经 prompt 强化 + 启发式兜底 + 执行器接线
+  （P4+P4b）三层后，**纯 query 天然声明并真实执行 rag_retrieve**——无需 probe/直调/hack。
+
+### 回归（含 P4b/反幻觉改动）
+
+- 全量回归：**209 passed, 8 skipped, 0 failed in ~68-82s**（test_e2e_dynamic_planning 50 /
+  test_graph 142 / test_rag_web_parallel_e2e 17）。
+- 注：本轮初跑回归一度 9 分钟卡顿——根因是 run_commands 会话残留 `LLM_MODE=real` + key，
+  pytest 继承后走真实 LLM；清理 env 后恢复基线速度。测试本身无慢点。
+
 ## 遗留（P2/P4 + 新发现）
 
 - ~~P2: loop_count 显式圈数计数器（挂起）~~→ 已完成：`graph_loop_count`（见 v8.1）
-- P4: 拆 91d8ce5 大杂烩提交；清理一次性脚本；test_final_deliverable_exists 偶发红；βeta.parse
-  Pydantic serializer warnings 规避；用户旧 key 轮换（新 key 亦建议用后轮换）
+- ~~P4: planner prompt 工具声明强化（few-shot + 硬性规则或执行器兜底），使纯 query 自然触发
+  rag_retrieve~~→ **已完成（v8.4/v8.5）**：client.py planner prompt 硬性示例 + nodes.py
+  `need_rag` 启发式兜底 + executor.py `rag_retrieve` 服务端接线 + `_wrap_structured_as_legacy`
+  兼容包装。终极验证 v3 纯自然路径 6 项判定全 true（PASS）。
+- P4 待办(仍开放)：拆 91d8ce5 大杂烩提交；清理一次性脚本；test_final_deliverable_exists 偶发红；
+  βeta.parse Pydantic serializer warnings 规避；`sk-a341…dcf` key 已用后轮换（不入库、不进 git）
 
 ## v8.1 续记：精华题 1 重跑 + deliverable 写回修复 + 精华题 3 循环护栏（已完成）
 

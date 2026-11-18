@@ -358,5 +358,44 @@ async def main():
     print("RAG+Web e2e test done")
 
 
+# ==================== 0c. executor 侧 rag_retrieve 别名路由（P4）====================
+
+class TestExecutorRagRetrieveAlias:
+    """P4 修复: planner prompt 引导的工具名 rag_retrieve 此前在 executor 无服务端分支,
+    会落到 Electron 兜底(ok=False)。修复后与 rag_search 同走 _exec_rag_search 真实 RAG。"""
+
+    @pytest.mark.asyncio
+    async def test_rag_retrieve_routes_to_server_side_rag(self):
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from app.services.tools.executor import _execute_single_tool
+
+        rag_instance = MagicMock()
+        rag_instance.query = AsyncMock(return_value={
+            "retrieval": {"results": [{"content": "青海农牧预算数据", "doc_title": "doc1", "rrf_score": 0.91}]},
+            "context": {"context": "项目预算占比：硬件45%...", "evidence_ids": ["ev_001"], "should_refuse": False},
+            "contradiction": {"has_contradiction": False},
+        })
+        with patch("app.services.rag.get_rag_service", return_value=rag_instance), \
+             patch("app.services.tools.executor._guard_dispatch_tool_call", new=AsyncMock(return_value=None)):
+            result = await _execute_single_tool(
+                "rag_retrieve", {"query": "青海农牧预算", "top_k": 3}
+            )
+        assert result.get("status") == "success", f"rag_retrieve 应走服务端 RAG 成功, 实际: {result}"
+        assert result.get("ok") is True, f"P4b: 结构化结果应包装出 ok=True(grap collect 以 ok 判成功), 实际: {result}"
+        assert result.get("content_length", 0) > 0, f"P4b: 应带 content_length(供 prev_summary 透传), 实际: {result}"
+        assert result.get("meta", {}).get("hit_count", 0) >= 1, f"应命中至少1条检索结果: {result}"
+        rag_instance.query.assert_awaited_once_with(
+            query="青海农牧预算", user_acl_tags=["public"], top_k=3, enable_rerank=False
+        )
+
+    @pytest.mark.asyncio
+    async def test_rag_retrieve_empty_query_returns_schema_error(self):
+        from unittest.mock import AsyncMock, patch
+        from app.services.tools.executor import _execute_single_tool
+        with patch("app.services.tools.executor._guard_dispatch_tool_call", new=AsyncMock(return_value=None)):
+            result = await _execute_single_tool("rag_retrieve", {})
+        assert result.get("status") == "error", f"空 query 应返回 schema 错误, 实际: {result}"
+
+
 if __name__ == "__main__":
     asyncio.run(main())

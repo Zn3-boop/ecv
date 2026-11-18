@@ -1677,3 +1677,41 @@ class TestRouteBlockedPostValidate:
         assert route_after_task_plan(state) == "task_plan_collect_node", (
             f"blocked+tool_name 应优先走 task_plan_collect_node, 实际: {route_after_task_plan(state)}"
         )
+# ============================================================
+# 追加片段：TestRagKeywordFallback （P4 检索语义兜底验收）
+# 背景：planner(glm-5.3-flash) 工具声明不稳定 —— 步骤描述明写「RAG检索知识库/使用关键词检索」却
+#   不填 tool_name。此前无检索词兜底分支(仅 image/content:generate/algo:plot), 检索步骤被当作
+#   纯文本生成(LLM 伪造检索清单), 真实 RAG 永不触发。修复: 工具触发链新增 need_rag 分支。
+# ============================================================
+class TestRagKeywordFallback:
+    @pytest.mark.asyncio
+    async def test_retrieval_verb_plus_kb_triggers_rag_retrieve(self, patch_llm_plan, patch_tool_execute_ok, patch_rag_ok):
+        """描述含「RAG检索知识库」(检索动词语义) 且无 tool_name → 兜底路由到 rag_retrieve 并真实执行"""
+        graph, state, config = _build_state_and_run_graph(RAW_QUERY_QINGHAI)
+        result = await graph.ainvoke(state, config=config)
+        items = result.get("task_plan_items", [])
+        step1 = next((it for it in items if it.get("step_index") == 1), None)
+        assert step1 is not None, f"应找到步骤1: {[(x.get('step_index'), x.get('description', '')) for x in items]}"
+        assert step1.get("tool_name", "") == "rag_retrieve", (
+            f"检索步骤应兜底路由到 rag_retrieve, 实际 tool_name={step1.get('tool_name', '')!r}; "
+            f"全部步骤: {[(x.get('step_index'), x.get('tool_name', '')) for x in items]}"
+        )
+        assert step1.get("tool_args", {}).get("top_k") == 5, "rag_retrieve tool_args 应含 top_k=5"
+        assert step1.get("tool_args", {}).get("query"), "rag_retrieve tool_args 应含 query(raw_query 兜底)"
+        # 工具调用记录里必须出现 rag_retrieve 且执行成功
+        results = result.get("task_plan_results", [])
+        rag_call = next((r for r in results if r.get("tool_name") == "rag_retrieve"), None)
+        assert rag_call is not None, f"应存在 rag_retrieve 工具调用: {[(r.get('step_index'), r.get('tool_name')) for r in results]}"
+        assert rag_call.get("tool_result", {}).get("ok") is True, "rag_retrieve 工具执行应成功"
+
+    @pytest.mark.asyncio
+    async def test_report_step_referencing_prior_retrieval_not_re_retrieved(self, patch_llm_plan, patch_tool_execute_ok, patch_rag_ok):
+        """纯写作步骤(描述含检索结果引用但非检索语义) 不得被兜底成 rag_retrieve, 防重复检索"""
+        graph, state, config = _build_state_and_run_graph(RAW_QUERY_QINGHAI)
+        result = await graph.ainvoke(state, config=config)
+        items = result.get("task_plan_items", [])
+        text_step = next((it for it in items if "撰写项目简报正文" in it.get("description", "")), None)
+        assert text_step is not None, f"应找到简报正文步骤: {[(x.get('step_index'), x.get('description', '')) for x in items]}"
+        assert text_step.get("tool_name", "") != "rag_retrieve", (
+            f"纯写作步骤不应被兜底成 rag_retrieve, 实际 tool_name={text_step.get('tool_name', '')!r}"
+        )

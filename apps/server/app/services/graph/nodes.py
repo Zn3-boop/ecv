@@ -1542,6 +1542,17 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                 need_image = any(k in desc_lower or k in output_lower for k in (
                     "截图", "截屏", "screenshot",
                 ))
+                # P4: rag_retrieve 关键词兜底 —— planner 未显式声明工具时, 步骤描述含检索语义
+                # (检索/查询/搜索/查找 + 知识库/RAG/资料/数据) 仍触发真实 RAG 检索;
+                # 排除「检索到/检索的/检索所得」等引用前序检索结果的写作步骤, 防止重复检索。
+                rag_verbs = ("检索", "查询", "搜索", "查找")
+                rag_objects = ("知识库", "rag", "资料", "数据")
+                rag_exclude_marks = ("检索到", "检索的", "检索所得")
+                need_rag = (
+                    any(v in desc_lower or v in output_lower for v in rag_verbs)
+                    and any(o in desc_lower or o in output_lower for o in rag_objects)
+                    and not any(m in desc_lower or m in output_lower for m in rag_exclude_marks)
+                )
                 # FIX_ORDER v2 第2条: needs_plot 收窄为「动词 + 具体图表类型」组合匹配。
                 plot_verbs = ("绘制", "画", "生成", "制作")
                 plot_chart_types = ("饼图", "柱状图", "柱图", "折线图", "线图", "散点图", "面积图", "bar", "pie", "line")
@@ -1569,6 +1580,11 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                     tool_args_triggered = {"region": "", "output_path": ""}
                     tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
                     history_log.append(f"tool_trigger: 任务{next_idx}触发image:screenshot")
+                elif need_rag:
+                    tool_name_triggered = "rag_retrieve"
+                    tool_args_triggered = {"query": raw_query, "top_k": 5}
+                    tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
+                    history_log.append(f"tool_trigger: 任务{next_idx}触发rag_retrieve(P4检索语义兜底)")
                 elif need_file_gen:
                     tool_name_triggered = "content:generate"
                     content_type = "word" if "word" in output_lower else "ppt" if "ppt" in output_lower else "html" if "html" in output_lower else "document"

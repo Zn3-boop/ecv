@@ -734,6 +734,35 @@ async def _exec_image_understand(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _wrap_structured_as_legacy(result: dict[str, Any]) -> dict[str, Any]:
+    """P4b: 结构化返回体(status/summary/data/meta) → 兼容 ok/content_length 的返回体。
+
+    graph 的 task_plan_collect_node 以 tool_result["ok"] 判定执行成功、以
+    tool_result["content_length"] 判定交付物有效性；executor 的 RAG 服务端实现
+    (_make_structured_result) 只有 status 字段 → 检索真实命中也会被误判为失败。
+    此包装仅在 executor 出口做兼容转换，不改共享的 _make_structured_result 本体。
+    """
+    ok = result.get("status") == "success"
+    data = result.get("data", "")
+    summary = result.get("summary", "")
+    content_length = len(summary) if summary else (len(str(data)) if data else 0)
+    wrapped = {
+        "ok": ok,
+        "status": result.get("status", ""),
+        "summary": summary,
+        "data": data,
+        "content_length": content_length,
+        "meta": result.get("meta", {}),
+    }
+    if not ok and result.get("error"):
+        wrapped["error"] = result["error"]
+    elif not ok:
+        wrapped["error"] = {"type": result.get("error", {}).get("type", "execution")
+                            if isinstance(result.get("error"), dict) else "execution",
+                            "suggestion": summary}
+    return wrapped
+
+
 async def _exec_rag_search(args: dict[str, Any]) -> dict[str, Any]:
     """
     rag_search 服务端实现：调用 RAG 服务检索内部知识库
@@ -1002,9 +1031,13 @@ async def _execute_single_tool(name: str, args: dict[str, Any]) -> dict[str, Any
     if name == "image:understand":
         return await _exec_image_understand(args)
 
-    # ===== 0-rag. rag_search 服务端RAG检索（不经过 Electron）=====
-    if name == "rag_search":
-        return await _exec_rag_search(args)
+    # ===== 0-rag. rag_search / rag_retrieve 服务端RAG检索（不经过 Electron）=====
+    # P4: rag_retrieve 是 planner prompt 引导的工具名(client.py task_plan_global_llm 判定规则),
+    # 执行器必须能接住 —— 此前仅有 rag_search 分支, rag_retrieve 会落到 Electron 兜底(ok=False)。
+    # 两工具参数兼容(query/top_k/rerank/acl_tags), 统一走 _exec_rag_search。
+    # P4b: 结构化结果包装为兼容 ok/content_length 的返回体(graph collect 节点以 ok 判成功)。
+    if name in ("rag_search", "rag_retrieve"):
+        return _wrap_structured_as_legacy(await _exec_rag_search(args))
 
     # ===== 0-ocr. ocr_screen 服务端OCR识别（不经过 Electron）=====
     if name == "ocr_screen":

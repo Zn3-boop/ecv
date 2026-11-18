@@ -308,6 +308,8 @@ async def task_plan_global_llm(raw_query: str) -> list[dict[str, Any]]:
             f"- tool_name: 该步骤需要显式调用的工具名（如 rag_retrieve / algo:plot / content:generate /\n"
             f"  image:screenshot / web:search），步骤本身不需要调用工具时输出空字符串\"\"；\n"
             f"  判定规则——描述里有明确工具诉求(检索/绘图/生成文件/截图)才填，纯LLM思考类步骤一律留空，禁止输出 JSON null\n"
+            f"  硬性示例——描述含「检索知识库/知识库查询/RAG检索/查询资料」→ tool_name 必须填 rag_retrieve，\n"
+            f"    tool_args 填 {{\"query\": 检索关键词, \"top_k\": 5}}；\"基于/依据检索结果撰写\" 这类纯写作步骤一律留空\n"
             f"- tool_args: 对应工具的参数JSON对象，无工具或无需参数时输出空对象{{}}\n"
             f"- 规划规则：任务要有先后依赖顺序；不要合并任务；每一项产出物对应一个任务\n"
             f"schema {TaskPlanGlobalOutput.model_json_schema()}"
@@ -363,6 +365,9 @@ async def task_execute_llm(task_description: str, sub_plan: dict[str, Any], expe
             f"本轮子计划：{json.dumps(sub_plan, ensure_ascii=False)}\n"
             f"预期输出：{expected_output}\n"
             f"{prev_summary}\n"
+            f"硬性约束：只能引用 [前置步骤产出] 中真实出现的检索片段/数据；禁止编造不存在的文档编号、\n"
+            f"来源、引用或数据（如虚构『文档D-xxx』出处）。若前置检索结果为空或与主题明显无关，\n"
+            f"须如实说明『未检索到相关资料/检索结果相关性不足』，不得伪称来自检索。\n"
             f"直接输出交付物正文，不要输出其他说明文字。"
         )
         c = get_llm_client()
