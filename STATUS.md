@@ -161,6 +161,22 @@ env：`LLM_BASE_URL=https://gpt.api456.me/v1`、`LLM_API_KEY=<用户新 key，�
 - `test_e2e_dynamic_planning.py`：**48 passed, 8 skipped**（基线 44 → +4：deliverable×2 + 护栏×2）
 - `test_graph.py`：**142 passed**（无回归）
 
+## v8.2：RAG embedding 模型本地化（向量检索真实生效，不再降级 BM25-only）
+
+- **背景**：精华题 2 前置验证发现 `vector_search` 每次尝试在线下载
+  `sentence-transformers/all-MiniLM-L6-v2`（huggingface.co 直连 SSL 证书失败）→ 自动降级
+  BM25-only；BM25 检索可用但缺语义召回。
+- **模型来源**：D 盘旧工程已有完整本地模型
+  （`D:\ecv - 副本\apps\server\models\all-MiniLM-L6-v2`，含 model.safetensors 90MB +
+  tokenizer + 1_Pooling + 2_Normalize），复制到 `apps/server/models/all-MiniLM-L6-v2`
+  （该目录已被 .gitignore 忽略，仅本机生效，不入库）。
+- **代码**（store.py `_get_embedding_model`）：`RAG_EMBEDDING_MODEL` 环境变量为空时 →
+  优先本地 `apps/server/models/all-MiniLM-L6-v2`（绝对路径自动设 `TRANSFORMERS_OFFLINE/HF_HUB_OFFLINE=1`），
+  目录不存在才回退在线仓库名。commit `5c618c4`。
+- **验证**：模型加载 12.9s、FAISS 索引构建 2596 chunks、`rag.query` 命中 3 条且分数混合
+  向量(0.56/0.54)+BM25(194.97) → **RRF 融合真实生效**。
+- **回归**：`test_rag_web_parallel_e2e.py` **15 passed**（store.py 改动无破坏）。
+
 # FIX_ORDER v6 收口记录（分支 fix/graph-termination，工作区 → 提交）
 
 基准：`c1fdf8d`（v5 联调记录提交后，工作区仅剩 `test_response_cleaning.py` 未提交改动）。
