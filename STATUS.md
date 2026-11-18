@@ -3,6 +3,49 @@
 基准：当前工作区（非 HEAD）。v4 从提交工作区起步，完成第 0/4/5/6 条。
 铁律约束：不修改任何现有测试断言；只允许新增测试；结论必须带证据。
 
+# FIX_ORDER v9 收口记录（P5 通用内容落地 + 「总结→Word」纵向通路修复）
+
+基准：`8036f14`（v8.5 收口提交后，工作区干净）。
+
+## 需求背景：用户问「发视频让他总结然后写入 word 是否可以验证整体通路」
+
+三段链路证据化诊断（读代码 + 实测，非猜测）：
+
+| 环节 | 现状 | 证据 |
+|---|---|---|
+| ① 视频→文本 | **无运行时管线** | `/yolo/detect-video` 只做目标检测（person/car 计数）；VLM 只暴露单图 `describe_image`；tool_registry 明确 `cannot_do="不能识别视频内容"`；RAG 中「关键帧 video@…」文本是预注入，代码库无生成管线 |
+| ② LLM 总结 | **真实可用** | 已在 v8.5 终极验证（1699 字符真实产出） |
+| ③ Word 写入 | **半通：graph 的 content:generate 走 Electron(9000)** | executor.py 原无 content:generate 服务端分支 → 走 Electron → 9000 未运行必然 `ClientConnectorError`；但本地 `save_word_document` 已实测可写 .docx（36KB PK 头有效），只是没被接线 |
+
+## P5 实施：content:generate 服务端通用落地（绕开 Electron）
+
+- **executor.py `_exec_content_generate`**（新，821 行前）：content:generate 服务端本地实现，
+  `content_type` 多格式分发——word/docx/document→.docx（save_word_document，失败回退 rtf）；
+  html/md/markdown/json/txt/text/article/code/python/ppt→对应扩展名 utf-8 落盘。
+  返回结构化体（ok/path/exists/size/format/ext/file_type/content_length），
+  `_execute_single_tool` 0-content 段（1193 行）优先于 Electron 命中。
+- **nodes.py need_file_gen 分支**（1588-1614 行）：tool_args 注入 `content: agent_result`
+  （本步骤 LLM 产出的正文本体）——「生成Word报告」步骤的正文真正能落盘；
+  content_type 识别扩展 markdown/md/json；filegen 动词加「保存为/保存成」。
+- **schema 三处同步扩展**（tool_registry.py:289 内置注册、tools/schema.py:177、agents/content_gen.py:26）：
+  content_type enum 加 `md/markdown/json/txt`（否则 `_validate_tool_params` 拦截 format）；
+  补 title/content 参数。config/tools.yaml:132 同步补参数定义。
+- **测试（均新增加用例，不动既有断言）**：
+  - `TestContentGenerateServerSide`（test_rag_web_parallel_e2e.py，3 用例）：word→.docx PK 头、
+    html/md/json/document→对应文件、空 content→结构化错误。**核心回归点：Electron 9000 未运行时仍成功**。
+  - `TestContentGenerateContentInjection`（test_e2e_dynamic_planning.py，2 用例）：graph e2e 断言
+    need_file_gen 触发 content:generate 时 `tool_args["content"] == agent_result`、content_type 按描述映射。
+- **回归**：test_e2e_dynamic_planning + test_rag_web_parallel_e2e = **72 passed, 8 skipped, 0 failed (83s)**。
+- **真实验证**（Electron 未运行）：`_execute_single_tool("content:generate", {content_type:"word", content:…})`
+  → status=success，本地写出 36,863B 有效 .docx（PK 头）——「总结→Word」纵向通路打通。
+
+## 遗留（P2 候选，未阻塞本轮）
+
+- **视频→字幕→总结**：基础设施已具备（voice_provider ffmpeg 音频解码 + local-whisper/STT 5051 端口），
+  待确认 ffmpeg 与 whisper 模型可用后，可接线「视频抽音轨→Whisper 转写→LLM 总结→P5 Word 落地」。
+- P4 待办（延续）：拆 91d8ce5 大杂烩提交；清理一次性脚本；test_final_deliverable_exists 偶发红；
+  Pydantic serializer warnings 规避；`sk-a341…dcf` key 已用后轮换。
+
 # FIX_ORDER v7 收口记录（分支 fix/graph-termination）
 
 基准：`8ae05ca`（v6 收口提交后，工作区仅剩 requirements 两个文件未提交改动 + freeze_snapshot.txt untracked）。
