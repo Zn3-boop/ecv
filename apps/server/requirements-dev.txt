@@ -1,2 +1,7 @@
+# Test dependencies (aligned to installed: pytest 9.1.1 / pytest-asyncio 1.4.0 / pytest-randomly 5.1.0)
+# ASCII-only comments (pip reads requirements with locale encoding on Windows).
 -r requirements.txt
-pytest>=8.0,<9.0
+pytest>=9.1,<10               # installed 9.1.1 (old bound <9.0 conflicted with installed version)
+pytest-asyncio>=1.4,<2.0      # installed 1.4.0 (pytest.ini asyncio_mode=auto + tests/conftest.py import)
+pytest-randomly>=5.1,<6.0     # installed 5.1.0 (plugin, auto-loaded by pytest, no explicit import)
+matplotlib>=3.8,<4.0          # installed 3.11.2 (test-only: test_tool_call_write_draw.py TestMatplotlibDraw; product code has no matplotlib usage)

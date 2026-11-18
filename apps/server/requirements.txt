@@ -1,59 +1,76 @@
-# AI Desktop Agent — 后端核心依赖
+# AI Desktop Agent - backend core dependencies
+# Versions aligned to current venv (2026-11 freeze snapshot); clean-venv verify in STATUS.md v7.
+# Style: >=min,<next-major for every line; pinned version noted as comment (ASCII only, pip reads
+# requirements files with locale encoding on Windows - non-ASCII comments break pip install).
 
-# Web 框架
-fastapi>=0.111,<1.0
-uvicorn[standard]>=0.30,<1.0
+# Web framework
+fastapi>=0.111,<1.0            # installed 0.136.1
+uvicorn[standard]>=0.30,<1.0   # installed 0.46.0
 
-# 数据
-python-dotenv>=1.0,<2.0
-pydantic>=2.7,<3.0
+# Data
+python-dotenv>=1.0,<2.0        # installed 1.2.2
+pydantic>=2.7,<3.0             # installed 2.13.4
 
-# HTTP 客户端
-httpx>=0.27,<1.0
-openai>=1.58.0
+# HTTP client
+aiohttp>=3.9,<4.0              # installed 3.13.5 (executor.py top-level import)
+httpx>=0.27,<1.0               # installed 0.28.1
+# openai 3.x differs from 1.x; cap <4.0 to avoid breaking (installed 3.16.2)
+openai>=1.58,<4.0              # installed 3.16.2
 
-# 本地快脑(Ollama 小模型 logprob 决策)
-ollama>=0.4
+# Agent graph orchestration (LangGraph)
+langgraph>=1.2,<2.0            # installed 1.2.11 (top-level import in app/services/graph/graph.py)
+PyYAML>=6.0,<7.0               # installed 6.0.3 (checkers.py top-level import)
 
-# 工具
-python-multipart>=0.0.9,<1.0
-python-docx>=1.1,<2.0
+# Observability (LangFuse, lazy-loaded, explicit LANGFUSE_ENABLED)
+langfuse>=4.15,<5.0            # installed 4.15.4 (app/services/observability/langfuse_client.py)
 
-# 本地 Whisper STT（Faster-Whisper 本地语音识别）
-faster-whisper>=1.0,<2.0
-soundfile>=0.12,<1.0
+# YOLO onnx inference (lazy-loaded)
+onnxruntime>=1.26,<2.0         # installed 1.26.0 (app/services/yolo/service.py)
 
-# 截图
-mss>=9.0,<10.0
+# Local fast brain (Ollama small-model logprob decision)
+# Optional: NOT installed in current venv (FAST_BRAIN_ENABLED=false default); pip install ollama to enable
+# real import site: app/services/fastbrain/fastbrain.py:96 (try/except lazy import, missing -> degraded)
+ollama>=0.4,<1.0
 
-# OCR（可选，PaddleOCR优先，Tesseract降级）
-# paddleocr>=2.8  # 取消注释启用PaddleOCR
-# pytesseract>=0.3.10  # 取消注释启用Tesseract
-# Pillow>=10.0  # OCR依赖
+# Tools
+filelock>=3.13,<4.0           # installed 3.29.0 (graph memory store top-level import)
+python-multipart>=0.0.9,<1.0   # installed 0.0.28
+python-docx>=1.1,<2.0          # installed 1.2.0
 
-# RAG向量检索
-sentence-transformers>=2.6,<3.0
+# Local Whisper STT (Faster-Whisper)
+faster-whisper>=1.0,<2.0       # installed 1.2.1
+soundfile>=0.12,<1.0           # installed 0.13.1
 
-# 可观测性
-# prometheus_client>=0.20  # 生产环境启用
-# opentelemetry-sdk>=1.25  # OTel tracing已内置
-# langfuse>=2.0  # Langfuse已内置
+# Screenshot
+mss>=10.0,<11.0                # installed 10.2.0 (old bound <10.0 conflicted with installed version)
+pywin32>=306                    # installed 311 (office_automation.py top-level win32com/pythoncom)
 
-# RAG评测（可选）
-# ragas>=0.1  # 取消注释启用RAGAS评测
-# datasets>=2.18  # RAGAS依赖
+# OCR (optional, PaddleOCR preferred, Tesseract fallback)
+# paddleocr>=2.8  # uncomment to enable PaddleOCR
+# pytesseract>=0.3.10  # uncomment to enable Tesseract
+# Pillow>=10.0  # OCR dependency
 
-# VLM 本地视觉语言模型（可选，取消注释启用）
+# RAG vector retrieval
+sentence-transformers>=6.1,<7.0  # installed 6.1.0 (old bound <3.0 conflicted with installed version)
+
+# Observability (Prometheus/OTel for production)
+# prometheus_client>=0.20  # enable in production
+# opentelemetry-sdk>=1.25  # OTel tracing built in
+
+# RAG eval (optional)
+# ragas>=0.1  # uncomment to enable RAGAS eval
+# datasets>=2.18  # RAGAS dependency
+
+# VLM local vision-language model (optional, enable with VLM_ENABLED=true)
 # torch>=2.1  # PyTorch
 # transformers>=4.49.0  # Qwen2.5-VL
-# qwen-vl-utils>=0.0.8  # Qwen VL 图片预处理
-# accelerate>=0.27  # 模型加载加速
-# Pillow>=10.0  # 图片处理
+# qwen-vl-utils>=0.0.8  # Qwen VL image preprocessing
+# accelerate>=0.27  # model loading acceleration
+# Pillow>=10.0  # image processing
 
-# YOLO 目标检测（可选，取消注释启用）
-# ultralytics>=8.3.0  # YOLOv8/v11 检测（自动安装 torch/opencv-python 依赖）
-# 说明：也可不安装 ultralytics，把 YOLO_MODEL 指向本地 .onnx 模型，
-#       服务会用已内置的 onnxruntime 推理（无需额外 pip 安装）。
+# YOLO detection (optional ultralytics engine)
+# ultralytics>=8.3.0  # YOLOv8/v11 detection (pulls torch/opencv-python)
+# Note: onnx engine uses onnxruntime declared above, no extra install required.
 
-# 注意：PostgreSQL 驱动已移除，项目使用 SQLite（内置）
-# 如需 PostgreSQL：pip install psycopg2-binary>=2.9.9
+# Note: PostgreSQL driver removed; project uses SQLite (built-in)
+# For PostgreSQL: pip install psycopg2-binary>=2.9.9
