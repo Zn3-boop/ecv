@@ -397,5 +397,93 @@ class TestExecutorRagRetrieveAlias:
         assert result.get("status") == "error", f"空 query 应返回 schema 错误, 实际: {result}"
 
 
+# ==================== 0d. content:generate 服务端通用落地（P5）====================
+
+class TestContentGenerateServerSide:
+    """P5 修复: content:generate 此前无服务端分支 → 走 Electron(9000), 未启动必然失败,
+    导致「LLM总结 → 保存Word/HTML」纵向通路断裂。修复后服务端本地多格式落盘:
+    word → .docx(PK头), html/md/json/txt → 对应文本; 完全不依赖 Electron。"""
+
+    @pytest.mark.asyncio
+    async def test_word_docx_written_locally_without_electron(self):
+        """Electron 不启动地场景下, content_type=word 应本地写出有效 .docx(PK zip 头)。"""
+        from unittest.mock import AsyncMock, patch
+        import tempfile
+        from app.services.tools.executor import _execute_single_tool
+
+        tmp = tempfile.mkdtemp(prefix="p5_word_")
+        out_path = tmp + "/report.docx"
+        with patch("app.services.tools.executor._guard_dispatch_tool_call", new=AsyncMock(return_value=None)):
+            result = await _execute_single_tool("content:generate", {
+                "task": "生成项目总结报告",
+                "content_type": "word",
+                "content": "【项目总结】\n第一章 背景\n这是 P5 验证生成的正文内容。",
+                "output_path": out_path,
+            })
+        # _wrap_raw_result 成功时把 ok/path/size 等平铺字段包进 data
+        assert result.get("status") == "success", f"content:generate(word) 应成功, 实际: {result}"
+        data = result.get("data") or {}
+        assert data.get("ok") is True, f"data.ok 应为 True: {result}"
+        assert data.get("path") == out_path, f"应返回写入路径: {result}"
+        assert data.get("exists") is True
+        assert data.get("size", 0) > 0, f"docx 应有非零大小: {result}"
+        assert data.get("format") == "word"
+        assert data.get("file_type") == "zip/docx", f"docx 文件头应为 PK: {result}"
+        # 文件物理存在且是有效 zip
+        import os
+        assert os.path.exists(out_path) and os.path.getsize(out_path) > 0
+        with open(out_path, "rb") as f:
+            head = f.read(4)
+        assert head[:2] == b"PK", f"docx 魔数应为 PK, 实际: {head!r}"
+
+    @pytest.mark.asyncio
+    async def test_html_and_markdown_and_json_text_formats(self):
+        """content_type=html/md/json 应分别写出 .html/.md/.json 文本文件, 内容完整。"""
+        from unittest.mock import AsyncMock, patch
+        import tempfile
+        from app.services.tools.executor import _execute_single_tool
+
+        cases = [
+            ("html", ".html", "<h1>标题</h1><p>正文</p>"),
+            ("md", ".md", "# 标题\n\n- 要点1\n- 要点2"),
+            ("json", ".json", '{"summary": "测试", "items": [1, 2]}'),
+            ("document", ".docx", "通用文档正文"),
+        ]
+        for content_type, ext, content in cases:
+            tmp = tempfile.mkdtemp(prefix="p5_fmt_")
+            out_path = tmp + f"/out{ext}"
+            with patch("app.services.tools.executor._guard_dispatch_tool_call", new=AsyncMock(return_value=None)):
+                result = await _execute_single_tool("content:generate", {
+                    "task": "生成内容",
+                    "content_type": content_type,
+                    "content": content,
+                    "output_path": out_path,
+                })
+            assert result.get("status") == "success", f"{content_type} 应成功: {result}"
+            data = result.get("data") or {}
+            assert data.get("ok") is True
+            expected_format = "word" if content_type == "document" else content_type
+            assert data.get("format") == expected_format, f"{content_type} 格式映射错误: {result}"
+            import os
+            assert os.path.exists(out_path), f"{content_type} 文件应存在: {out_path}"
+            if content_type != "document":
+                with open(out_path, "r", encoding="utf-8") as f:
+                    assert content in f.read(), f"{content_type} 内容应完整写入"
+
+    @pytest.mark.asyncio
+    async def test_empty_content_returns_structured_error(self):
+        """content 缺失/空时不应蹦裸异常, 应返回结构化错误(提示注入 agent_result)。"""
+        from unittest.mock import AsyncMock, patch
+        from app.services.tools.executor import _execute_single_tool
+        with patch("app.services.tools.executor._guard_dispatch_tool_call", new=AsyncMock(return_value=None)):
+            result = await _execute_single_tool("content:generate", {
+                "task": "写报告", "content_type": "word",
+            })
+        assert result.get("status") == "error", f"空 content 应失败: {result}"
+        data = result.get("data") or {}
+        assert data.get("ok") is False, f"data.ok 应为 False: {result}"
+        assert "content" in (data.get("error") or ""), f"错误信息应提示缺 content: {result}"
+
+
 if __name__ == "__main__":
     asyncio.run(main())

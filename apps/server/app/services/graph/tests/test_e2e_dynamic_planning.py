@@ -1715,3 +1715,110 @@ class TestRagKeywordFallback:
         assert text_step.get("tool_name", "") != "rag_retrieve", (
             f"纯写作步骤不应被兜底成 rag_retrieve, 实际 tool_name={text_step.get('tool_name', '')!r}"
         )
+# ==================== P5. content:generate 服务端落地 + 链级注入验收 ====================
+# 背景: content:generate 此前无服务端分支 → 走 Electron(9000), 未启动必然失败,
+# 「LLM总结 → 保存Word/HTML」纵向通路断裂。P5 修复:
+#   a) executor 加 content:generate 服务端本地分支(多格式落地, 完全脱离 Electron)
+#   b) nodes.py need_file_gen 分支把 agent_result 注入 tool_args["content"],
+#      使 LLM 产出的正文本体真正落盘。
+
+@pytest.fixture
+def patch_tool_execute_record():
+    """记录所有工具调用的 (name, args), 供断言 content:generate 收到注入的 content"""
+    if not USE_MOCK:
+        yield None
+        return
+    calls: list[tuple[str, dict]] = []
+
+    async def _fake_execute(name: str, args: dict) -> dict:
+        calls.append((name, dict(args)))
+        if name == "algo:plot":
+            return _make_plot_result()
+        if name in ("rag_search", "rag_retrieve"):
+            return {"ok": True, "data": "检索结果: 青海农牧投入数据", "content_length": 120}
+        if name == "content:generate":
+            return _make_content_gen_result()
+        return {"ok": True, "data": "default mock result", "content_length": 200}
+
+    with patch(
+        "app.services.tools.executor._execute_single_tool",
+        new=AsyncMock(side_effect=_fake_execute),
+    ) as m:
+        m.calls = calls
+        yield m
+
+
+@pytest.mark.e2e
+class TestContentGenerateContentInjection:
+    """P5 链级验收: need_file_gen 触发 content:generate 时, 必须把 agent_result 作为
+    content 注入 tool_args, content_type 按描述映射为 word/ppt/html/md/json。"""
+
+    @pytest.mark.asyncio
+    async def test_word_step_injects_agent_result_as_content(
+        self, patch_llm_plan_market, patch_tool_execute_record
+    ):
+        """「生成Word市场分析报告」步骤 → content:generate + content_type=word + content=agent_result"""
+        graph, state, config = _build_state_and_run_graph("撰写青海农牧市场分析报告")
+        result = await graph.ainvoke(state, config=config)
+        assert result.get("task_plan_status") == "completed", (
+            f"计划应完成, 实际: {result.get('task_plan_status')} / {result.get('last_error')}"
+        )
+        cg_calls = [(n, a) for n, a in patch_tool_execute_record.calls if n == "content:generate"]
+        assert cg_calls, f"应触发 content:generate, 实际工具调用: {[n for n, _ in patch_tool_execute_record.calls]}"
+        name, args = cg_calls[0]
+        assert name == "content:generate"
+        assert args.get("content_type") == "word", (
+            f"「Word市场分析报告」应映射 content_type=word, 实际: {args.get('content_type')}"
+        )
+        assert args.get("content") == "B" * 200, (
+            f"应注入本步骤 LLM 产出的 agent_result(\"B\"*200) 作为 content, 实际: {str(args.get('content'))[:50]!r}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_markdown_and_html_type_mapping(
+        self, patch_tool_execute_record
+    ):
+        """content_type 映射: html/md/json 描述应映射对应格式。走完整 graph 循环。"""
+        plan = [
+            {"step_index": 1, "description": "生成HTML简报文档", "expected_output": "HTML简报", "status": "pending"},
+            {"step_index": 2, "description": "导出Markdown总结", "expected_output": "MD总结", "status": "pending"},
+            {"step_index": 3, "description": "保存为JSON数据文件", "expected_output": "JSON数据", "status": "pending"},
+        ]
+        with patch(
+            "app.services.llm.client.task_plan_global_llm", new=AsyncMock(return_value=plan)
+        ), patch(
+            "app.services.llm.client.task_plan_sub_plan_llm",
+            new=AsyncMock(side_effect=lambda task, hist: _make_sub_plan(task.get("description", ""))),
+        ), patch(
+            "app.services.llm.client.task_execute_llm",
+            new=AsyncMock(return_value=("AGENT_BODY" * 20)),
+        ):
+            graph, state, config = _build_state_and_run_graph(
+                "生成简报与总结", recursion_limit=40
+            )
+            result = await graph.ainvoke(state, config=config)
+
+        assert result.get("task_plan_status") == "completed", (
+            f"计划应完成, 实际: {result.get('task_plan_status')} / {result.get('last_error')}"
+        )
+        # 收集各步骤最终 tool_name 与 tool_args
+        items = result.get("task_plan_items", [])
+        tool_by_step = {x.get("step_index"): x.get("tool_name", "") for x in items}
+        args_by_step = {x.get("step_index"): x.get("tool_args", {}) for x in items}
+        assert tool_by_step.get(1) == "content:generate", f"HTML步骤应触发 content:generate: {tool_by_step}"
+        assert args_by_step.get(1, {}).get("content_type") == "html", (
+            f"HTML 描述应映射 html: {args_by_step.get(1)}"
+        )
+        assert tool_by_step.get(2) == "content:generate", f"MD步骤应触发 content:generate: {tool_by_step}"
+        assert args_by_step.get(2, {}).get("content_type") == "md", (
+            f"Markdown 描述应映射 md: {args_by_step.get(2)}"
+        )
+        assert tool_by_step.get(3) == "content:generate", f"JSON步骤应触发 content:generate: {tool_by_step}"
+        assert args_by_step.get(3, {}).get("content_type") == "json", (
+            f"JSON 描述应映射 json: {args_by_step.get(3)}"
+        )
+        # 每步 tool_args 都应携带 content=agent_result
+        for step_idx in (1, 2, 3):
+            assert args_by_step.get(step_idx, {}).get("content") == ("AGENT_BODY" * 20), (
+                f"步骤{step_idx} 应注入 agent_result(AGENT_BODY*20): {str(args_by_step.get(step_idx, {}).get('content'))[:40]!r}"
+            )
