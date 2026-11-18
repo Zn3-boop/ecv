@@ -1405,6 +1405,122 @@ class TestRemedyFieldReplacesHeuristic:
             f"全部步骤: {[(x.get('step_index'), x.get('description', ''), x.get('is_remedy', False)) for x in items]}"
         )
 # ============================================================
+# 追加片段：TestRemedyCountPerChain （P1：remedy_count 全局计数 → 单链计数）
+# 背景：修复前 remedy_count = sum(is_remedy) 是全图累计，3 条互不相干的补救链共用
+#   同一个 MAX_REMEDY_STEPS 额度。真实场景误伤举例：任务A补救了2次、任务B补救了1次，
+#   全局计数=3 已满，此时任务C(failed但自己的链上0条补救)拿不到补救，被标记failed。
+# 修复：只统计 remedy_for == current_idx 的补救数——每条失败链独立拥有 MAX_REMEDY_STEPS 额度。
+class TestRemedyCountPerChain:
+    @pytest.mark.asyncio
+    async def test_other_chains_budget_does_not_block_this_chain(self):
+        """任务C失败时，其他链已消耗的补救额度不影响C自己的补救（全局计数→单链计数的核心修复）"""
+        from app.services.graph.nodes import task_plan_collect_node
+        from app.services.graph.state import init_state
+
+        state = init_state(RAW_QUERY_QINGHAI, session_id="test_chain_count", user_id="test_user")
+        # 全局 is_remedy 计数=3 已满；但任务C(step 5) 自己的链上 0 条补救，应该仍能获得补救。
+        state["task_plan_items"] = [
+            {"step_index": 1, "description": "任务A步骤1", "status": "failed", "depends_on": [], "priority": "P0",
+             "deliverable": "d", "expected_output": "o", "retry_count": 2, "is_remedy": False},
+            {"step_index": 2, "description": "任务A补救1", "status": "done", "depends_on": [], "priority": "P0",
+             "deliverable": "d", "expected_output": "o", "retry_count": 0, "is_remedy": True, "remedy_for": 1},
+            {"step_index": 3, "description": "任务A补救2", "status": "done", "depends_on": [], "priority": "P0",
+             "deliverable": "d", "expected_output": "o", "retry_count": 0, "is_remedy": True, "remedy_for": 2},
+            {"step_index": 4, "description": "任务B补救1", "status": "done", "depends_on": [], "priority": "P0",
+             "deliverable": "d", "expected_output": "o", "retry_count": 0, "is_remedy": True, "remedy_for": 4},
+            {"step_index": 5, "description": "任务C：撰写简报正文", "status": "pending", "depends_on": [], "priority": "P0",
+             "deliverable": "简报正文", "expected_output": "简报正文", "retry_count": 0, "is_remedy": False},
+        ]
+        state["task_plan_current_idx"] = 5
+        state["task_plan_results"] = []
+        state["tool_result"] = {"ok": False, "error": "content:generate 生成失败"}
+        state["tool_name"] = "content:generate"
+        result = await task_plan_collect_node(state)
+        items = result.get("task_plan_items", [])
+        # 任务C 自己的链上 0 条补救 → 必须追加补救(补救步骤 remedy_for=5)
+        chain_c_remedies = [x for x in items if x.get("remedy_for") == 5]
+        assert len(chain_c_remedies) >= 1, (
+            f"任务C自己的链上无补救, 不应被其他链的全局额度挤掉; "
+            f"实际 items={[(x.get('step_index'), x.get('remedy_for'), x.get('is_remedy')) for x in items]}"
+        )
+        # 且原任务C仍应保持 blocked(等补救产出), 不被误标记 failed
+        step_c = next(x for x in items if x.get("step_index") == 5)
+        assert step_c.get("status") == "blocked", (
+            f"任务C失败后应保持 blocked(等待补救), 实际: {step_c.get('status')}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_same_chain_budget_still_capped(self):
+        """单链额度仍生效：同一任务自己的补救链达到 MAX_REMEDY_STEPS 后不再追加（防单链无限补救）"""
+        from app.services.graph.nodes import task_plan_collect_node
+        from app.services.graph.state import init_state
+
+        state = init_state(RAW_QUERY_QINGHAI, session_id="test_chain_cap", user_id="test_user")
+        # 任务A(step 1) 已补救了 MAX_REMEDY_STEPS(3) 次 (remedy_for=1 ×3), 再次失败
+        state["task_plan_items"] = [
+            {"step_index": 1, "description": "任务A", "status": "blocked", "depends_on": [], "priority": "P0",
+             "deliverable": "d", "expected_output": "o", "retry_count": 2, "is_remedy": False},
+            {"step_index": 2, "description": "任务A补救1", "status": "blocked", "depends_on": [], "priority": "P0",
+             "deliverable": "d", "expected_output": "o", "retry_count": 0, "is_remedy": True, "remedy_for": 1},
+            {"step_index": 3, "description": "任务A补救2", "status": "blocked", "depends_on": [], "priority": "P0",
+             "deliverable": "d", "expected_output": "o", "retry_count": 0, "is_remedy": True, "remedy_for": 1},
+            {"step_index": 4, "description": "任务A补救3", "status": "blocked", "depends_on": [], "priority": "P0",
+             "deliverable": "d", "expected_output": "o", "retry_count": 0, "is_remedy": True, "remedy_for": 1},
+        ]
+        state["task_plan_current_idx"] = 1
+        state["task_plan_results"] = []
+        state["tool_result"] = {"ok": False, "error": "content:generate 又失败"}
+        state["tool_name"] = "content:generate"
+        result = await task_plan_collect_node(state)
+        items = result.get("task_plan_items", [])
+        # 自己的链已达 3 条 → 不再追加第 4 条补救
+        chain_a_remedies = [x for x in items if x.get("remedy_for") == 1]
+        assert len(chain_a_remedies) == 3, (
+            f"任务A自己的补救链达上限后不应再追加, 实际链上补救数={len(chain_a_remedies)}; "
+            f"items={[(x.get('step_index'), x.get('remedy_for'), x.get('is_remedy')) for x in items]}"
+        )
+        # 补救上限耗尽 → 任务A 标记 failed
+        step_a = next(x for x in items if x.get("step_index") == 1)
+        assert step_a.get("status") == "failed", (
+            f"自身补救链达上限后任务A应标记failed, 实际: {step_a.get('status')}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_remedy_step_failure_does_not_block_other_chain(self):
+        """补救步骤自身失败(不级联)时，不影响其他独立任务的补救额度（单链+is_self_remedy 组合）"""
+        from app.services.graph.nodes import task_plan_collect_node
+        from app.services.graph.state import init_state
+
+        state = init_state(RAW_QUERY_QINGHAI, session_id="test_chain_indep", user_id="test_user")
+        # 补救步骤(step 2, is_remedy=True, remedy_for=1) 自身失败 → 不级联新补救
+        # 任务B(step 3) 独立失败 → 自己的链上 0 条补救 → 仍应获得补救
+        state["task_plan_items"] = [
+            {"step_index": 1, "description": "任务A", "status": "blocked", "depends_on": [], "priority": "P0",
+             "deliverable": "d", "expected_output": "o", "retry_count": 2, "is_remedy": False},
+            {"step_index": 2, "description": "补救任务1(对任务A)", "status": "pending", "depends_on": [], "priority": "P0",
+             "deliverable": "补救产出", "expected_output": "补救产出", "retry_count": 0,
+             "is_dynamic": True, "is_remedy": True, "remedy_for": 1},
+            {"step_index": 3, "description": "任务B：整合生成简报", "status": "pending", "depends_on": [], "priority": "P0",
+             "deliverable": "简报", "expected_output": "简报", "retry_count": 0, "is_remedy": False},
+        ]
+        # 第一次调用：补救步骤(step 2)执行失败
+        state["task_plan_current_idx"] = 2
+        state["task_plan_results"] = []
+        state["tool_result"] = {"ok": False, "error": "补救工具也失败"}
+        state["tool_name"] = "content:generate"
+        _ = await task_plan_collect_node(state)
+        # 第二次调用：任务B(step 3) 独立失败
+        state["task_plan_current_idx"] = 3
+        state["tool_result"] = {"ok": False, "error": "content:generate 生成失败"}
+        result2 = await task_plan_collect_node(state)
+        items = result2.get("task_plan_items", [])
+        # 补救步骤自身失败不应追加新补救(防级联)
+        new_cascades = [x for x in items if x.get("is_remedy", False) and x.get("remedy_for") == 2]
+        assert len(new_cascades) == 0, f"补救步骤自身失败不应级联, 实际: {new_cascades}"
+        # 任务B 自己的链应获得补救
+        chain_b = [x for x in items if x.get("remedy_for") == 3]
+        assert len(chain_b) >= 1, f"任务B独立失败应获得补救, 实际 items={items}"
+# ============================================================
 # 追加片段：TestRouteBlockedPostValidate （FIX_ORDER v5 第4条验收）
 # 第4条背景：route_after_task_plan 的 completed 分支有
 #   `if state.get("last_error"): return "post_validate_gate"`，但 blocked/partial 分支没有——

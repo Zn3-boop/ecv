@@ -1672,8 +1672,12 @@ async def task_plan_collect_node(state: AgentState) -> dict[str, Any]:
                     remedy_spec = _pick_remedy_tool(tool_name, it.get("tool_args", {}), it.get("description", ""))
                     # ⚠️ FIX_ORDER v5 第3条: 显式 is_remedy 字段替代中文子串启发式("解决任务"/"修复任务" in description)。
                     # 副作用修复: 描述里恰好含「修复任务」的真实计划步骤不再被误判为补救步骤、永远拿不到补救。
+                    # ⚠️ P1(单链计数): remedy_count 从「全局 is_remedy 求和」改为「按补救链计数」——
+                    #   只统计 remedy_for == current_idx(指向当前失败任务原步骤)的补救数, 每条失败链独立
+                    #   拥有 MAX_REMEDY_STEPS 额度。旧实现是全图累计, 3 条互不相干的补救共用同一额度,
+                    #   全局额度被前几条链占满后, 后续独立失败任务拿不到补救(真实场景误伤)。
                     is_self_remedy = bool(it.get("is_remedy", False))
-                    remedy_count = sum(1 for x in items if x.get("is_remedy", False))
+                    remedy_count = sum(1 for x in items if x.get("remedy_for") == current_idx)
                     if not is_self_remedy and remedy_count < MAX_REMEDY_STEPS and remedy_spec is not None:
                         new_idx = max(x["step_index"] for x in items) + 1 if items else 0
                         remedy_tool_name, remedy_tool_args = remedy_spec
@@ -1710,8 +1714,9 @@ async def task_plan_collect_node(state: AgentState) -> dict[str, Any]:
                     # ⚠️ FIX_ORDER v5 第2条: 降级路径同样透传 tool_args + description。
                     remedy_spec = _pick_remedy_tool(tool_name, it.get("tool_args", {}), it.get("description", ""))
                     # ⚠️ FIX_ORDER v5 第3条: 降级路径同样用显式 is_remedy 字段判断（替代中文子串启发式）。
+                    # ⚠️ P1(单链计数): 与失败路径一致, 按 remedy_for == current_idx 计当前链的补救数, 不再全图累计。
                     is_self_remedy = bool(it.get("is_remedy", False))
-                    remedy_count = sum(1 for x in items if x.get("is_remedy", False))
+                    remedy_count = sum(1 for x in items if x.get("remedy_for") == current_idx)
                     if not is_self_remedy and remedy_count < MAX_REMEDY_STEPS and remedy_spec is not None:
                         new_idx = max(x["step_index"] for x in items) + 1 if items else 0
                         remedy_tool_name, remedy_tool_args = remedy_spec
