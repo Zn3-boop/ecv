@@ -67,6 +67,100 @@
 - **Cline 禁止 `git add` 任何含 API Key 的文件**（智谱 `1eb8a4d2…`、中转 `bo-m2CtI…`；用户新提供的
   `sk-KKeyMXQO…` 用于 P3 联调，同样禁止入库）。本地脚本含 key 已在 `.gitignore` 的 `!!` 列表中未被追踪。
 
+# FIX_ORDER v8（P3 真实 LLM 端到端联调）执行记录
+
+基准：`75e0f53`（v7 收口提交后，工作区干净）。分支 fix/graph-termination。
+
+## P3 闸门（最小 planner 连通性验证）— 已通过
+
+env：`LLM_BASE_URL=https://gpt.api456.me/v1`、`LLM_API_KEY=<用户新 key，不入库>`、
+`LLM_MODEL=claude-opus-5.5`、`TASK_PLAN_MAX_TOKENS=4000`。
+
+- **步骤1 models + 最小补全**（`p3_gateway_probe.py`，temp 目录，key 环境变量）：
+  - `/v1/models` 鉴权 OK，11 模型：claude-opus-5.5 / claude-sonnet-5.5 / gpt-5.3-codex /
+    gpt-5.4 / gpt-5.5 / gpt-5.6-luna / gpt-5.6-sol / gpt-5.6-terra / gpt-6-astra / gpt-6-sol / gpt-6.1-sol。
+  - 最小补全（claude-opus-5.5）：`finish_reason=stop`，`usage.completion_tokens=29`，
+    `completion_tokens_details.reasoning_tokens=25` —— **验证 v5 结论：推理模型 token 花在
+    reasoning_content，planner max_tokens 必须留足**（默认 2000，实测 4000 安全）。
+- **步骤2 真实规划 query**（`p3_gateway_planner.py`，query=青海农牧平台简报）：
+  - `task_plan_global_llm` 返回 **4 items**（非空 ✓）；`beta.chat.completions.parse` 结构化输出路径成功。
+  - **tool_name/tool_args 全量透传 + null 归一**：step2 纯 LLM 步骤归一为 `""`/`{}`，无 null ✓
+  - 3 步声明真实工具：`step1 rag_retrieve`(query/threshold/top_k) → `step3 algo:plot`(pie, data/format/title)
+    → `step4 content:generate`(content_type=input_data=html_report) ✓
+  - 已知噪音：`beta.parse` 成功后 `msg.model_dump()` 触发 Pydantic serializer warnings（adapter 元数据
+    字段类型不符），不影响 parsed 返回与功能；真实运行会打 warnings，后续可在 llm_parse_with_retry
+    序列化 raw 时规避（P4 项）。
+
+## 工具真实/mock 对照表（P3 判定前提，读代码定案非猜测）
+
+| 工具名 | 注册/实现 | 真实/mock | 证据 |
+|---|---|---|---|
+| rag_retrieve | graph node `nodes.py:265 rag_retrieve_node` | **真实** | 调 `get_rag_service()`→RAGService→DualIndexStore（BM25+向量 + RRF 重排），query/top_k/rerank 参数 |
+| rag_search | executor `_exec_rag_search`(737) 服务端直连 | **真实** | 同 RAGService，`_make_structured_result` 包装 |
+| image:understand | executor 1002 服务端直连 | **真实(可降级)** | `_exec_image_understand`(665)：VISION_MODEL 配置时多模态 LLM，否则降级元数据 |
+| ocr_screen | executor 1010 服务端直连 | **真实** | `_exec_ocr_screen`(792)→`get_ocr_service()`（PaddleOCR/Tesseract） |
+| content:generate | tools.yaml:132 + executor | **真实(Electron)** | 走 `aiohttp.post(ELECTRON_TOOL_URL)`，Electron 不在跑 → ClientConnectorError |
+| algo:plot | tools.yaml:394 + tool_registry:400 | **只注册无实现** | executor 无 `algo:plot` 服务端分支，走 Electron；失败走 `_pick_remedy_tool` 降级 content:generate 文字说明 |
+| image:screenshot | tools.yaml:188 | **真实(Electron)** | 同 content:generate，依赖 Electron |
+| ide:launch | executor 1027 预处理 | **真实(Electron)** | create_project 本地写模板文件；其余走 Electron |
+| **web:search** | **无注册、无实现** | **mock 不存在** | 全仓仅测试文件 mock（test_e2e 273/326）与 llm client 提示词提及；tools.yaml 无此条 → **综述题「全网检索」维度无法真实执行** |
+| browser:search | executor 1084 预处理 | 真实(Electron) | 转 `app:launch` 打开 baidu/google，需 Electron |
+| network:request/browser:execute/... | executor 保留 | 真实(Electron) | 走 `_execute_single_tool` 末端 Electron |
+
+**结论（供精华题设计）**：P3 精华题检索维度只能用 `rag_retrieve`（真实，但知识库数据量取决于 RAG_STORE_DIR
+种子）；`web:search` **不可用**（无实现）→ 涉及「检索同类产品缺陷/全网政策」的题项需调整预期或改用
+`browser:search`（依赖 Electron）。
+
+## 遗留（P2/P4 + 新发现）
+
+- ~~P2: loop_count 显式圈数计数器（挂起）~~→ 已完成：`graph_loop_count`（见 v8.1）
+- P4: 拆 91d8ce5 大杂烩提交；清理一次性脚本；test_final_deliverable_exists 偶发红；βeta.parse
+  Pydantic serializer warnings 规避；用户旧 key 轮换（新 key 亦建议用后轮换）
+
+## v8.1 续记：精华题 1 重跑 + deliverable 写回修复 + 精华题 3 循环护栏（已完成）
+
+### 数据流修复：exec 成功路径把真实产出写回 item.deliverable
+
+- **根因**（P3 精华题 1 首跑 766s 暴露）：计划期把 `expected_output`（中文预期描述）塞进
+  `deliverable`，执行成功路径从不写回 `agent_result` → 交付物汇总拿到的是计划期中文占位
+  （202 字符/9 词），真实英文产出只存在于 `state["agent_result"]`/results。
+- **修复**（nodes.py task_planner_node exec_ok 分支）：`it["deliverable"] = agent_result;
+  it["deliverable_size"] = len(agent_result)`；expected_output 保留作预期参照。
+- **回归保护**（test_e2e_dynamic_planning.py TestDeliverable）：
+  - `test_executed_deliverable_written_back`：mock `task_execute_llm` 返回 `"A"*200`，断言所有
+    completed 步骤 `deliverable == "A"*200` 且 `deliverable_size == 200`。
+  - `test_blocked_step_keeps_plan_expected_deliverable`：未执行成功步骤 deliverable 保持计划期值。
+
+### 精华题 1 重跑验证（glm-5.3 新网关，TASK_EXECUTE_MAX_TOKENS=8000，419.4s）
+
+- `task_plan_status=completed`、8/8 步 completed、`last_error=None`；交付物 8 段/6641 字符 ——
+  **写回修复生效（此前是 202 字符占位）**。
+- 偏差（LLM 行为问题，非数据流 bug）：全局计划把任务拆 8 步（引言/优点/缺点/结论各 1 步 +
+  拼接 + 校对），step7/8 又各自产出全文 → 交付物叠加，总词数 705 远超 220–250；且产出为中文
+  而非英文（planner 全程中文描述）。结论：字数/语言达标需要约束强化（后续引导），graph 链路
+  本身已通。
+
+### 精华题 3：LangGraph 循环护栏（graph_loop_count 显式圈数计数器）
+
+- **缺口**（STATUS v8 遗留 P2）：整个图无「本次 run 转了多少圈」显式计数，planner/executor
+  间的环只能靠 `GraphRecursionError` 崩溃兜底；recursion_limit 是崩溃兜底，不该当正常退出路径。
+- **实现**：
+  - `state.py`：AgentState 增 `graph_loop_count: int`；init_state 默认 0。
+  - `nodes.py`：`MAX_GRAPH_LOOPS=int(os.getenv("GRAPH_MAX_LOOPS","50"))`；task_planner_node
+    入口自增 + 超限（>50）熔断为 `failed` 终态（写 last_error、all_finished=True），走
+    route_after_task_plan 的 memory_persist_node 安全收尾；全部 10 处 return 携带计数。
+  - 阈值核算：最坏 6 步计划 ≈ 全局 1 + 6×3（含 2 次重试）+ 补救 3 ≈ 22，默认 50 留 2 倍余量。
+- **测试**（TestGraphLoopGuard）：
+  - `test_graph_loop_guard_trips_and_marks_failed`：MAX_GRAPH_LOOPS=3 时模拟重入 5 次 →
+    熔断 failed + last_error 含「循环次数」+ all_finished=True。
+  - `test_graph_loop_guard_records_count_in_plane`：正常 6 步计划 `graph_loop_count >= 步数+1`
+    且 ≤ MAX_GRAPH_LOOPS，不误熔断。
+
+### 回归
+
+- `test_e2e_dynamic_planning.py`：**48 passed, 8 skipped**（基线 44 → +4：deliverable×2 + 护栏×2）
+- `test_graph.py`：**142 passed**（无回归）
+
 # FIX_ORDER v6 收口记录（分支 fix/graph-termination，工作区 → 提交）
 
 基准：`c1fdf8d`（v5 联调记录提交后，工作区仅剩 `test_response_cleaning.py` 未提交改动）。
