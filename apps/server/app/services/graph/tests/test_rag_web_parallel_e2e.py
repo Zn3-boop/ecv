@@ -485,5 +485,103 @@ class TestContentGenerateServerSide:
         assert "content" in (data.get("error") or ""), f"错误信息应提示缺 content: {result}"
 
 
+# ==================== 0f. video:transcribe 服务端视频转写（P2）====================
+
+class TestVideoTranscribeServerSide:
+    """P2 修复: 「视频→文本」此前无运行时管线(/yolo/detect-video 只做目标检测计数,
+    VLM 只支持单图)。修复后 executor 新增 video:transcribe 服务端分支:
+    复用 voice_provider.transcribe_video(进程内 faster-whisper + ffmpeg 抽音轨),
+    输出带时间戳字幕 {ok, text, segments, duration}, 完全脱离 Electron/5051。
+    本组用例 patch voice_provider 与 guard, 只验证 executor 侧接线与结构化返回。"""
+
+    @pytest.mark.asyncio
+    async def test_transcribe_ok_returns_structured_result(self):
+        """video:transcribe 成功 → status=success, data 含 ok/text/segments/duration"""
+        from unittest.mock import AsyncMock, patch
+        import tempfile
+        from app.services.tools.executor import _execute_single_tool
+
+        tmp = tempfile.mkdtemp(prefix="p2_video_")
+        video_path = tmp + "/demo.mp4"
+        # voice_provider.transcribe_video 被 patch, 路径只需存在(executor 先行 os.path.exists 检查)
+        with open(video_path, "wb") as f:
+            f.write(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 100)
+
+        fake_vp_result = {
+            "ok": True,
+            "text": "大家好 这是测试视频",
+            "segments": [
+                {"start": 0.0, "end": 1.5, "text": "大家好"},
+                {"start": 1.5, "end": 3.0, "text": "这是测试视频"},
+            ],
+            "duration": 3.0,
+            "language": "zh",
+            "model": "small",
+            "video_path": video_path,
+            "segment_count": 2,
+        }
+        with patch("app.services.tools.executor._guard_dispatch_tool_call", new=AsyncMock(return_value=None)), \
+             patch("app.services.voice_provider.voice_provider.transcribe_video", return_value=fake_vp_result):
+            result = await _execute_single_tool("video:transcribe", {
+                "video_path": video_path, "language": "zh",
+            })
+
+        assert result.get("status") == "success", f"video:transcribe 应成功: {result}"
+        data = result.get("data") or {}
+        assert data.get("ok") is True, f"data.ok 应为 True: {result}"
+        assert data.get("text") == "大家好 这是测试视频"
+        assert data.get("segment_count") == 2
+        assert data.get("duration") == 3.0
+        assert data.get("video_path") == video_path
+        assert isinstance(data.get("segments"), list) and len(data["segments"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_missing_video_path_returns_structured_error(self):
+        """缺少 video_path → 结构化 error(video:transcribe 需要 video_path)"""
+        from unittest.mock import AsyncMock, patch
+        from app.services.tools.executor import _execute_single_tool
+        with patch("app.services.tools.executor._guard_dispatch_tool_call", new=AsyncMock(return_value=None)):
+            result = await _execute_single_tool("video:transcribe", {})
+        # tool_registry 注册了 required video_path → _validate_tool_params 先拦截, 返回 schema 结构化错误
+        assert result.get("status") == "error", f"缺 video_path 应失败: {result}"
+        err_txt = str(result)
+        assert "video_path" in err_txt, f"错误应提示缺 video_path: {result}"
+        assert "参数校验失败" in (result.get("summary") or ""), f"应提示参数校验失败: {result}"
+
+    @pytest.mark.asyncio
+    async def test_nonexistent_video_returns_structured_error(self):
+        """video_path 不存在 → 结构化 error(视频文件不存在)"""
+        from unittest.mock import AsyncMock, patch
+        from app.services.tools.executor import _execute_single_tool
+        with patch("app.services.tools.executor._guard_dispatch_tool_call", new=AsyncMock(return_value=None)):
+            result = await _execute_single_tool("video:transcribe", {
+                "video_path": "C:/no/such/file_xyz.mp4",
+            })
+        assert result.get("status") == "error", f"视频不存在应失败: {result}"
+        data = result.get("data") or {}
+        assert data.get("ok") is False
+        assert "不存在" in (data.get("error") or ""), f"错误应提示不存在: {result}"
+
+    @pytest.mark.asyncio
+    async def test_transcribe_failure_returns_structured_error(self):
+        """voice_provider 抛异常 → executor 捕获并返回结构化 error(不蹦裸异常)"""
+        from unittest.mock import AsyncMock, patch
+        import tempfile
+        from app.services.tools.executor import _execute_single_tool
+
+        tmp = tempfile.mkdtemp(prefix="p2_video_fail_")
+        video_path = tmp + "/fake.mp4"
+        with open(video_path, "wb") as f:
+            f.write(b"not a real video")
+
+        with patch("app.services.tools.executor._guard_dispatch_tool_call", new=AsyncMock(return_value=None)), \
+             patch("app.services.voice_provider.voice_provider.transcribe_video", side_effect=RuntimeError("whisper boom")):
+            result = await _execute_single_tool("video:transcribe", {"video_path": video_path})
+        assert result.get("status") == "error", f"转写异常应失败: {result}"
+        data = result.get("data") or {}
+        assert data.get("ok") is False
+        assert "whisper boom" in (data.get("error") or ""), f"应透传异常信息: {result}"
+
+
 if __name__ == "__main__":
     asyncio.run(main())

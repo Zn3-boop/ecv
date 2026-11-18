@@ -1822,3 +1822,92 @@ class TestContentGenerateContentInjection:
             assert args_by_step.get(step_idx, {}).get("content") == ("AGENT_BODY" * 20), (
                 f"步骤{step_idx} 应注入 agent_result(AGENT_BODY*20): {str(args_by_step.get(step_idx, {}).get('content'))[:40]!r}"
             )
+
+
+# ============================================================
+# 追加片段：TestVideoTranscribeRouting （P2 视频→字幕→总结→Word 纵向通路路由验收）
+# 背景：此前「视频→文本」无运行时管线 — /yolo/detect-video 只做目标检测计数,
+#   VLM 只支持单图 describe_image。P2 新增 video:transcribe 服务端分支
+#   (voice_provider.transcribe_video: ffmpeg 抽音轨 + faster-whisper 带时间戳转写),
+#   并接入 graph 工具触发链 need_video_transcribe 分支。本测试只验证「路由 + 参数注入」,
+#   真实转写由 executor 级单测(test_rag_web_parallel_e2e.py TestVideoTranscribeServerSide)与
+#   真实小样验证覆盖。
+# ============================================================
+@pytest.mark.e2e
+class TestVideoTranscribeRouting:
+    @pytest.mark.asyncio
+    async def test_video_step_routes_to_video_transcribe_with_path_extracted(self):
+        """步骤描述含「总结视频」+ 本地 mp4 路径 → 触发 video:transcribe 且 video_path 被提取注入"""
+        video_abs = "C:\\Users\\demo\\clips\\demo.mp4"
+        plan = [
+            {"step_index": 1, "description": f"总结视频 {video_abs}", "expected_output": "视频字幕文本", "status": "pending"},
+        ]
+        with patch(
+            "app.services.llm.client.task_plan_global_llm", new=AsyncMock(return_value=plan)
+        ), patch(
+            "app.services.llm.client.task_plan_sub_plan_llm",
+            new=AsyncMock(side_effect=lambda task, hist: _make_sub_plan(task.get("description", ""))),
+        ), patch(
+            "app.services.llm.client.task_execute_llm",
+            new=AsyncMock(return_value="字幕转写文本内容 大家好 这是测试视频的转写结果。" * 3),
+        ), patch(
+            "app.services.tools.executor._execute_single_tool",
+            new=AsyncMock(side_effect=lambda name, args: {
+                "ok": True,
+                "data": "转写字幕: 大家好",
+                "text": "大家好",
+                "segments": [{"start": 0.0, "end": 1.0, "text": "大家好"}],
+                "duration": 1.0,
+                "content_length": 300,
+            }),
+        ):
+            graph, state, config = _build_state_and_run_graph(
+                f"总结视频 {video_abs}", recursion_limit=20
+            )
+            result = await graph.ainvoke(state, config=config)
+
+        items = result.get("task_plan_items", [])
+        step1 = next((it for it in items if it.get("step_index") == 1), None)
+        assert step1 is not None, f"应找到步骤1: {[(x.get('step_index'), x.get('description', '')) for x in items]}"
+        assert step1.get("tool_name", "") == "video:transcribe", (
+            f"视频步骤应路由到 video:transcribe, 实际 tool_name={step1.get('tool_name', '')!r}; "
+            f"全部步骤: {[(x.get('step_index'), x.get('tool_name', '')) for x in items]}"
+        )
+        args = step1.get("tool_args", {})
+        assert "demo.mp4" in args.get("video_path", ""), (
+            f"tool_args 应注入提取到的视频路径, 实际: {args}"
+        )
+
+    @pytest.mark.asyncio
+    async def test_video_step_without_path_still_routes_tool(self):
+        """描述含「提炼台词」但无路径 → 仍路由 video:transcribe, video_path 为空(executor 返回明确错误)"""
+        plan = [
+            {"step_index": 1, "description": "提炼台词并总结", "expected_output": "台词总结", "status": "pending"},
+        ]
+        with patch(
+            "app.services.llm.client.task_plan_global_llm", new=AsyncMock(return_value=plan)
+        ), patch(
+            "app.services.llm.client.task_plan_sub_plan_llm",
+            new=AsyncMock(side_effect=lambda task, hist: _make_sub_plan(task.get("description", ""))),
+        ), patch(
+            "app.services.llm.client.task_execute_llm",
+            new=AsyncMock(return_value="视频台词转写结果文本 大家好 这里是对测试视频内容的完整转写。" * 3),
+        ), patch(
+            "app.services.tools.executor._execute_single_tool",
+            new=AsyncMock(side_effect=lambda name, args: {
+                "ok": False,
+                "error": "video:transcribe 需要 video_path 参数", "content_length": 0,
+            }),
+        ):
+            graph, state, config = _build_state_and_run_graph("提炼台词", recursion_limit=20)
+            result = await graph.ainvoke(state, config=config)
+
+        items = result.get("task_plan_items", [])
+        step1 = next((it for it in items if it.get("step_index") == 1), None)
+        assert step1 is not None, f"应找到步骤1: {[(x.get('step_index'), x.get('description', '')) for x in items]}"
+        assert step1.get("tool_name", "") == "video:transcribe", (
+            f"「提炼台词」应路由 video:transcribe, 实际: {step1.get('tool_name', '')!r}"
+        )
+        assert step1.get("tool_args", {}).get("video_path") == "", (
+            f"无路径时 video_path 应为空串: {step1.get('tool_args', {})}"
+        )
