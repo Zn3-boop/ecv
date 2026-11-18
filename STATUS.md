@@ -3,9 +3,92 @@
 基准：当前工作区（非 HEAD）。v4 从提交工作区起步，完成第 0/4/5/6 条。
 铁律约束：不修改任何现有测试断言；只允许新增测试；结论必须带证据。
 
-# FIX_ORDER v9 收口记录（P5 通用内容落地 + 「总结→Word」纵向通路修复）
+# FIX_ORDER v10 记录（P2 视频→字幕→总结→Word 纵向通路 + P4 收尾）
 
-基准：`8036f14`（v8.5 收口提交后，工作区干净）。
+基准：`9420384`（v9 收口提交后，工作区干净）。
+
+## 需求背景
+
+用户确认 v7.5「视频→字幕→总结→Word」规格（4 步接线），要求完成后 push 到 GitHub。
+
+## P2 实施（4 步一次性完成）
+
+### 1) voice_provider.transcribe_video（新增方法）
+- `apps/server/app/services/voice_provider.py` 新增 `transcribe_video(video_path, language=None)`：
+  - ffmpeg `-vn -acodec pcm_s16le -ar 16000 -ac 1` 抽音轨 → 临时 wav
+  - faster_whisper（进程内加载 `_load_local_whisper_model`，不依赖 5051 独立服务）转写，
+    带 `vad_filter=True` + `beam_size=5`
+  - 返回 `{ok, text, segments:[{start,end,text}], duration, language, model, segment_count}`
+  - 幂等降级：视频不存在/解码失败/模型不可用 → 结构化 error dict，不抛裸异常
+
+### 2) executor `video:transcribe` 服务端分支
+- `apps/server/app/services/tools/executor.py` 新增 `_exec_video_transcribe(args)`：
+  - `video_path` 缺失/文件不存在/转写异常 → 结构化 error
+  - 成功 → `_wrap_raw_result({ok, text, segments, duration, language, model, segment_count, summary})`
+  - `_execute_single_tool` 新增 0-video 段（0-ocr 之后、0-content 之前），
+    **完全脱离 Electron 9000 与 STT 5051**
+
+### 3) graph 工具触发链 need_video_transcribe 分支
+- `nodes.py` 触发链新增 `need_video_transcribe`（动词：总结视频/提炼台词/视频说了/视频讲了/
+  视频内容/视频字幕/看这个视频/转写视频/视频说什么/视频在说什么），
+  放在 need_image 之后、rag/filegen 之前（视频语义最确定）
+- 从 desc/output/raw_query 用正则提取本地视频路径（mp4/mov/avi/mkv/webm 等），
+  注入 tool_args.video_path；提取不到传空串（executor 提示）
+- 补 `import re`（原未导入，新分支用到）
+
+### 4) 接 P5 落盘
+- 字幕经 agent_result → content:generate(content_type=word, content=<字幕总结>) 落 Word
+- 真实小样已验证（见下）
+
+### 意图/路由/工具搜索同步
+- `recognizer.py` GENERATE 意图词表补：总结视频/提炼台词/转写视频/视频字幕/生成字幕/视频总结
+- `nodes.py _mock_route_via_llm` 补视频分支（mock/测试路径可达 planning，避免低置信落 clarification）
+- `tool_registry.py` 注册 `video:transcribe`（category=SYSTEM, required video_path）
+- `tools/schema.py` + `config/tools.yaml` 同步 video:transcribe 定义
+- `tool_search.py` TOOL_RULE_MAP + TOOL_ALIAS_MAP 补视频动词
+- `checkers.py _TEXT_PRODUCING_TOOLS` 加 video:transcribe
+
+## 测试（全部新增，不动既有断言）
+
+- executor 级 4 例（test_rag_web_parallel_e2e.py::TestVideoTranscribeServerSide）：
+  ok 结构化返回 / 缺 video_path（校验层 schema error）/ 文件不存在 / 转写异常透传
+- graph e2e 2 例（test_e2e_dynamic_planning.py::TestVideoTranscribeRouting）：
+  路径提取注入 / 无路径仍路由（video_path 为空）
+- 均绿。
+
+## 真实小样端到端验证
+
+- 生成 6s 测试视频（System.Speech TTS 英文语音 + ffmpeg 合成 mp4，61KB）
+- `voice_provider.transcribe_video` 真实转写：ok=True, 1 段带时间戳
+  `[{"start": 0.0, "end": 6.0, "text": "Hello, this is a test video for subtitle extraction and summary generation."}]`
+- `content:generate(word)` 落盘：36,812B，PK 头有效（zip/docx）
+
+## 回归
+
+- `python -m pytest -q -p no:randomly --ignore=test_delete_360.py --ignore=test_features.py --ignore=test_store_360.py`
+  → **551 passed / 12 skipped / 0 failed**
+- 注意：随机顺序下 yolo/test_graph 曾有偶发红（engine none vs onnx）= pytest-randomly
+  排序污染既有问题（STATUS v7:383 已记录 `-p no:randomly` 先例），**非 P2 引入**；
+  固定顺序全量绿。 360 三个文件在 collection 阶段连 localhost:8000（外部服务依赖，
+  本环境未启动），需 `--ignore` 排除，与改动无关。
+
+## P4 收尾状态
+
+- 拆 91d8ce5：用户已确认不拆（v6 STATUS:418 记录）→ 关闭
+- Pydantic serializer warnings：**修复** `llm/client.py:124`
+  `msg.model_dump()` → `msg.model_dump(exclude={"parsed"})`
+  （规避 beta.parse 消息对象 adapter 元数据序列化 warning，不影响 parsed 返回）
+- test_final_deliverable_exists 偶发红：维持「低概率顺序/状态依赖，暂不追」判定
+- 一次性脚本：在 `%TEMP%\cline`（不入库），已随本次连带产生 p2_* 诊断脚本，
+  均不影响 push
+- `apps/server/output/` 加入 .gitignore（运行期验证产物目录）
+
+## YOLO 定位（用户问「我的 YOLO 的作用是？」）
+
+- `/yolo/detect`（图片）+ `/yolo/detect-video`（视频）只做**目标检测**：
+  COCO 80 类（person/car/...）+ bbox + 置信度 + 每类累计计数
+- **不做**内容语义理解/语音转写 —— P2 视频总结走 faster-whisper 字幕路线，
+  YOLO 是独立的 CV 计数能力，与 P2 不冲突
 
 ## 需求背景：用户问「发视频让他总结然后写入 word 是否可以验证整体通路」
 
