@@ -19,6 +19,12 @@ TASK_STEP_MAX_RETRY = int(os.getenv("TASK_STEP_MAX_RETRY", "2"))
 TASK_STEP_TIMEOUT_S = int(os.getenv("TASK_STEP_TIMEOUT_S", "300"))
 TASK_MIN_OUTPUT_LEN = int(os.getenv("TASK_MIN_OUTPUT_LEN", "50"))
 MAX_REMEDY_STEPS = int(os.getenv("MAX_REMEDY_STEPS", "3"))
+# ⚠️ P3 精华题3: 图级循环护栏阈值。
+# task_planner_node 每进入一次自增 graph_loop_count, 超过此值强制熔断为 failed 终态。
+# 默认 50 必须容纳: 全局计划 1 次 + 每任务执行(含 TASK_STEP_MAX_RETRY=2 重试)最多 3 次
+# + 补救步骤(MAX_REMEDY_STEPS=3)若干次 → 最坏 6 步计划 ≈ 1 + 6*3 + 3 = 22, 留 2 倍余量。
+# 生产可用 GRAPH_MAX_LOOPS 覆盖。这是显式计数器, 把 recursion_limit 从「崩溃兜底」降级为「纯防御」。
+MAX_GRAPH_LOOPS = int(os.getenv("GRAPH_MAX_LOOPS", "50"))
 
 
 def _get_traced_execution():
@@ -1263,10 +1269,29 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
     - 全部完成: 标记completed, 汇总交付物
     """
     with NodeMetrics("task_planner_node"):
+        # ⚠️ P3 精华题3: 图级循环护栏 —— 每次进入自增 graph_loop_count。
+        # 此前整个图没有「本次 run 转了多少圈」的显式记录, planner/executor 间的环
+        # 只能靠 GraphRecursionError 崩溃兜底; 现在超过 MAX_GRAPH_LOOPS 即强制熔断
+        # 为 failed 终态, 让 recursion_limit 变成纯防御(不该是正常退出路径)。
+        loop_count = int(state.get("graph_loop_count", 0) or 0) + 1
+        if loop_count > MAX_GRAPH_LOOPS:
+            logger.error(
+                f"Task-Planner: 图循环圈数超限({loop_count}>{MAX_GRAPH_LOOPS}), 强制熔断收尾"
+            )
+            inc_counter("graph_loop_exhaust_total")
+            return {
+                "graph_loop_count": loop_count,
+                "task_plan_status": "failed",
+                "all_finished": True,
+                "last_error": f"任务规划循环次数超过上限({MAX_GRAPH_LOOPS}), 强制终止",
+                "error_type": "business",
+                "route_target": "",
+            }
+
         state["route_target"] = ""
         plan_enabled = state.get("task_plan_enabled", True)
         if not plan_enabled:
-            return {"route_target": ""}
+            return {"route_target": "", "graph_loop_count": loop_count}
 
         items = validate_task_plan_items(list(state.get("task_plan_items", [])))
         plan_status = state.get("task_plan_status", "")
@@ -1305,6 +1330,7 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                 "history_log": history_log,
                 "memory_summary": md,
                 "route_target": "",
+                "graph_loop_count": loop_count,
             }
 
         if not items and not plan_steps:
@@ -1352,16 +1378,18 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                     "history_log": history_log,
                     "memory_summary": md,
                     "route_target": "",
+                    "graph_loop_count": loop_count,
                 }
             logger.warning("Task-Planner: 全局计划生成失败, 降级到单步执行")
             return {
                 "task_plan_status": "completed",
                 "all_finished": True,
                 "route_target": "",
+                "graph_loop_count": loop_count,
             }
 
         if plan_status == "completed":
-            return {"route_target": ""}
+            return {"route_target": "", "graph_loop_count": loop_count}
 
         # ========== 找到第一个pending任务 ==========
         pending_items = [it for it in items if it.get("status") == "pending"]
@@ -1388,6 +1416,7 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                     "history_log": history_log,
                     "memory_summary": summary,
                     "route_target": "",
+                    "graph_loop_count": loop_count,
                 }
             blocked_items = [it for it in items if it.get("status") == "blocked"]
             if blocked_items:
@@ -1398,8 +1427,10 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                     "history_log": history_log,
                     "memory_summary": md,
                     "route_target": "",
+                    "graph_loop_count": loop_count,
                 }
-            return {"task_plan_status": "completed", "all_finished": True, "route_target": ""}
+            return {"task_plan_status": "completed", "all_finished": True, "route_target": "",
+                    "graph_loop_count": loop_count}
 
         target_item = pending_items[0]
         next_idx = target_item["step_index"]
@@ -1461,6 +1492,13 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                 if exec_ok:
                     it["status"] = "completed"
                     it["retry_count"] = 0
+                    # ⚠️ P3(真实LLM端到端联调)暴露: 此前的 deliverable 一直是计划期的
+                    # expected_output(中文预期描述), 真实执行产出 agent_result 从未写回 item.deliverable,
+                    # 导致下游 memory_summary/交付物汇总拿到的全是"预期描述"而非"实际产出"。
+                    # 修复: 执行成功后把真实产出写回 deliverable, expected_output 保留作预期参照。
+                    if agent_result:
+                        it["deliverable"] = agent_result
+                        it["deliverable_size"] = len(agent_result)
                 else:
                     it["retry_count"] = step_retry + 1
                     if it["retry_count"] > TASK_STEP_MAX_RETRY:
@@ -1598,6 +1636,7 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                 "tool_args": tool_call_result["tool_args"] if tool_call_result else {},
                 "tool_result": tool_call_result.get("tool_result", {}) if tool_call_result else {},
                 "route_target": "",
+                "graph_loop_count": loop_count,
             }
 
         logger.info(f"🔁 Task-Planner: 任务{next_idx}{'完成' if exec_ok else '失败'}, 还有{len(remaining)}项待执行\n{md}")
@@ -1615,6 +1654,7 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
             "tool_args": tool_call_result["tool_args"] if tool_call_result else {},
             "tool_result": tool_call_result.get("tool_result", {}) if tool_call_result else {},
             "route_target": "",
+            "graph_loop_count": loop_count,
         }
 
 

@@ -107,6 +107,13 @@ class AgentState(TypedDict, total=False):
     max_correction_loop: int
     correction_reason: str | None
 
+    # ========== 图级循环护栏 (P3 精华题3: 显式圈数计数器) ==========
+    # STATUS.md「已知未修」P2: 整个图没有「本次 run 转了多少圈」的显式记录,
+    # planner/executor 间的环只能靠 GraphRecursionError 兜底。此字段记录
+    # task_planner_node 累计进入次数, 超过 MAX_GRAPH_LOOPS 时强制熔断为 failed 终态,
+    # 把 recursion_limit 从「崩溃兜底」降级为「纯防御」。
+    graph_loop_count: int
+
     # ========== 多步规划执行 ==========
     is_multi_step: bool
     plan_steps: list[dict[str, Any]]
@@ -215,6 +222,7 @@ def init_state(
         correction_loop_count=0,
         max_correction_loop=int(os.getenv("MAX_CORRECTION_LOOP", "2")),
         correction_reason=None,
+        graph_loop_count=0,
         is_multi_step=False,
         plan_steps=[],
         current_step_index=0,

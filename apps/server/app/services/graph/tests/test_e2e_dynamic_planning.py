@@ -840,6 +840,104 @@ class TestDeliverable:
             assert "status" in it, "每个task_plan_item应有status"
             assert it["status"] in ("pending", "done", "completed", "blocked", "failed"), \
                 f"status应为有效值，实际: {it['status']}"
+
+    @pytest.mark.asyncio
+    async def test_executed_deliverable_written_back(self, patch_llm_plan, patch_tool_execute_ok, patch_rag_ok):
+        """P3(真实LLM联调)暴露的数据流修复:
+        执行成功(exec_ok)后, item.deliverable 必须写回真实产出 agent_result,
+        而不是保持计划期的 expected_output(中文预期描述)。
+        mock 下 task_execute_llm 返回 \"A\"*200, 断言 completed 步骤 deliverable 等于真实产出。"""
+        graph, state, config = _build_state_and_run_graph(RAW_QUERY_QINGHAI)
+        result = await graph.ainvoke(state, config=config)
+        items = result.get("task_plan_items", [])
+        completed_steps = [it for it in items if it.get("status") == "completed"]
+        assert len(completed_steps) > 0, "应有completed步骤"
+        for it in completed_steps:
+            assert it.get("deliverable") == "A" * 200, \
+                f"步骤{it['step_index']}({it.get('description','')[:20]})完成但deliverable未写回真实产出, 实际={str(it.get('deliverable',''))[:40]!r}"
+            assert it.get("deliverable_size", 0) == 200, \
+                f"步骤{it['step_index']} deliverable_size 应为200, 实际={it.get('deliverable_size')}"
+
+    @pytest.mark.asyncio
+    async def test_graph_loop_guard_trips_and_marks_failed(self):
+        """P3 精华题3: 循环护栏熔断 —— 模拟 planner 无限循环(每次产出过短→pending→重回 planner),
+        超过 MAX_GRAPH_LOOPS(测试设3) 后必须熔断为 failed 终态, 而不是等 GraphRecursionError 崩溃。"""
+        import app.services.graph.nodes as nodes_mod
+        orig = nodes_mod.MAX_GRAPH_LOOPS
+        nodes_mod.MAX_GRAPH_LOOPS = 3
+        try:
+            from app.services.graph.nodes import task_planner_node
+            state = init_state(RAW_QUERY_QINGHAI)
+            state["task_plan_enabled"] = True
+            state["task_plan_items"] = [
+                {"step_index": 1, "description": "写报告", "status": "pending", "depends_on": [], "priority": "P1",
+                 "deliverable": "", "expected_output": "报告", "retry_count": 0},
+            ]
+            # 走完 exec_ok→completed 主路径 3 次后, 第4次进入应触发熔断
+            with patch("app.services.llm.client.task_plan_sub_plan_llm",
+                       new=AsyncMock(return_value={"target": "写报告", "steps": []})), \
+                 patch("app.services.llm.client.task_execute_llm",
+                       new=AsyncMock(return_value="A" * 200)):
+                cur = dict(state)
+                final = None
+                for i in range(5):
+                    final = await task_planner_node(cur)
+                    cur.update(final)
+                    if cur.get("task_plan_status") == "failed":
+                        break
+            assert final is not None and cur.get("task_plan_status") == "failed", \
+                f"超过MAX_GRAPH_LOOPS应熔断为failed, 实际: {cur.get('task_plan_status')}"
+            assert cur.get("graph_loop_count", 0) > 3, \
+                f"熔断时graph_loop_count应>3, 实际: {cur.get('graph_loop_count')}"
+            assert "循环次数" in str(cur.get("last_error", "")), \
+                f"熔断应写入循环超限last_error, 实际: {cur.get('last_error')}"
+            assert cur.get("all_finished") is True, "熔断后应标记all_finished收尾"
+        finally:
+            nodes_mod.MAX_GRAPH_LOOPS = orig
+
+    @pytest.mark.asyncio
+    async def test_graph_loop_guard_records_count_in_plane(self):
+        """精华题3: 正常多步计划下 graph_loop_count 应随每次 planner 进入递增(每步至少1圈),
+        且不误熔断, 最终 completed。"""
+        from app.services.graph.nodes import MAX_GRAPH_LOOPS
+        graph, state, config = _build_state_and_run_graph(RAW_QUERY_QINGHAI)
+        result = await graph.ainvoke(state, config=config)
+        assert result.get("task_plan_status") == "completed"
+        loop_count = result.get("graph_loop_count", 0)
+        items = result.get("task_plan_items", [])
+        # 6步计划: 至少 全局1 + 每步>=1 = 7 圈; 移动端 Docker 慢环境上也不可能超过 MAX_GRAPH_LOOPS(50)
+        assert loop_count >= len(items) + 1, \
+            f"graph_loop_count应≥步数+1, 实际: {loop_count} (步数 {len(items)})"
+        assert loop_count <= MAX_GRAPH_LOOPS, \
+            f"正常计划不应触发熔断, graph_loop_count={loop_count} > MAX_GRAPH_LOOPS={MAX_GRAPH_LOOPS}"
+
+    @pytest.mark.asyncio
+    async def test_blocked_step_keeps_plan_expected_deliverable(self, patch_llm_plan):
+        """deliverable 写回修复的回归保护: 未执行成功的步骤, deliverable 不应当被真实产出覆盖。
+        (blocked/failed 步骤保持计划期字段, 由 collect/补救流程处理。)"""
+        from app.services.graph.nodes import task_planner_node
+        state = init_state(RAW_QUERY_QINGHAI)
+        state["task_plan_enabled"] = True
+        state["task_plan_items"] = [
+            {"step_index": 1, "description": "写报告", "status": "pending", "depends_on": [], "priority": "P1",
+             "deliverable": "计划期交付物", "expected_output": "计划期交付物", "retry_count": 0},
+        ]
+        state["task_plan_status"] = "planning"
+        state["task_plan_current_idx"] = 1
+        state["task_plan_results"] = []
+        state["history_log"] = []
+        # task_execute_llm 产出过短 → exec_ok=False → 步骤保持 pending(可重试), deliverable 不被真实产出覆盖
+        with patch("app.services.llm.client.task_plan_sub_plan_llm",
+                   new=AsyncMock(return_value={"target": "写报告", "steps": []})), \
+             patch("app.services.llm.client.task_execute_llm",
+                   new=AsyncMock(return_value="short")):
+            result = await task_planner_node(dict(state))
+        items_after = result.get("task_plan_items", [])
+        step1 = next(x for x in items_after if x["step_index"] == 1)
+        assert step1.get("status") != "completed", "产出过短应不标记完成"
+        assert step1.get("deliverable") == "计划期交付物", \
+            "未执行成功的步骤 deliverable 应保持计划期值, 避免被异常产出污染"
+
 # ============================================================
 # Test 8: task_planner_node 单元级直接测试
 # ============================================================
