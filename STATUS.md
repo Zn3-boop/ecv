@@ -43,8 +43,26 @@
 
 - **视频→字幕→总结**：基础设施已具备（voice_provider ffmpeg 音频解码 + local-whisper/STT 5051 端口），
   待确认 ffmpeg 与 whisper 模型可用后，可接线「视频抽音轨→Whisper 转写→LLM 总结→P5 Word 落地」。
+  - **P2 环境前置实测（v9 收口复核时点）**：`ffmpeg 8.1.1` 在 PATH ✅；`faster_whisper 1.2.1` 已装 ✅；
+    `local-whisper-stt/` 存在，base 模型已缓存（`models/models--Systran--faster-whisper-base` + `models/base`）✅；
+    **唯一缺口：STT 5051 端口未启动**（需 `cd local-whisper-stt && WHISPER_MODEL=base python server.py` 拉起）❌；
+    另见 `apps/server/app/api/voice.py:797 /transcribe-upload`（走 voice_provider，`VOICE_PROVIDER=local_whisper`
+    时在 server 进程内加载 faster_whisper，可不依赖 5051 独立服务）。VLM 模型 Qwen2.5-VL-3B-Instruct
+    也在 HF 缓存（视频逐帧路线的备选，非 P2 首选）。
 - P4 待办（延续）：拆 91d8ce5 大杂烩提交；清理一次性脚本；test_final_deliverable_exists 偶发红；
   Pydantic serializer warnings 规避；`sk-a341…dcf` key 已用后轮换。
+
+## v9 收口复核（用户回执核对，三项全过）
+
+- **提交信息无乱码**：`git log -3 --pretty=format:'%s'` 直读对象，三条登录库 message 均为正常中文；
+  之前回显乱码仅 PowerShell GBK 代码页渲染问题，**无需 amend**。
+- **用例差额对账**：v7 基线（8ae05ca）两文件 test 方法 = 49+15=64；HEAD = 60+20=80（与 collect-only
+  80 collected 精确一致）；净增 16（P5 5 + v8.x 11），**0 删除**；全量 passed 532→545（+13）中 3 个新增
+  用例运行期 skip（`无法拉取langfuse trace`，无 LANGFUSE key 环境），16=13 passed+3 skip 完全对齐。
+  结论：无既有用例被误删，收集口径无漂移。
+- **live probe 定位**：`_execute_single_tool` 直调探针 patch 掉 `_guard_dispatch_tool_call`（executor 级
+  常规做法），仅验证服务端分支落盘能力；带鉴权/护栏的端到端由 graph e2e（TestContentGenerateContentInjection）
+  覆盖。两者分工明确，不混用为同一证据。
 
 # FIX_ORDER v7 收口记录（分支 fix/graph-termination）
 
