@@ -1564,8 +1564,8 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                 # 改为「动词 + 文档类型」组合; word/ppt/html/mermaid/架构图/流程图/简历/材料包
                 # 是明确格式词, 保留单点匹配(不会误伤)。否则「摘要文档」「项目简报文档」等
                 # 交付物描述会永久抢占 if 链首位, 让 algo:plot 和 image:screenshot 永远轮不到。
-                filegen_verbs = ("生成", "输出", "导出", "撰写", "整理成", "写一份")
-                filegen_types = ("word", "docx", "ppt", "html", "报告", "材料包", "简历", "架构图", "mermaid", "流程图")
+                filegen_verbs = ("生成", "输出", "导出", "撰写", "整理成", "写一份", "保存为", "保存成")
+                filegen_types = ("word", "docx", "ppt", "html", "报告", "材料包", "简历", "架构图", "mermaid", "流程图", "markdown", "md", "json")
                 need_file_gen = (
                     (
                         any(v in desc_lower or v in output_lower for v in filegen_verbs)
@@ -1587,10 +1587,31 @@ async def task_planner_node(state: AgentState) -> dict[str, Any]:
                     history_log.append(f"tool_trigger: 任务{next_idx}触发rag_retrieve(P4检索语义兜底)")
                 elif need_file_gen:
                     tool_name_triggered = "content:generate"
-                    content_type = "word" if "word" in output_lower else "ppt" if "ppt" in output_lower else "html" if "html" in output_lower else "document"
-                    tool_args_triggered = {"task": description, "content_type": content_type}
+                    # P5: content_type 识别扩展到 markdown/md/json; 并把本步骤 LLM 刚刚
+                    # 产出的正文 agent_result 一并注入 tool_args['content'], 使 executor 的
+                    # content:generate 服务端本地分支直接落盘(不再依赖 Electron 9000)。
+                    if "word" in output_lower or "docx" in output_lower:
+                        content_type = "word"
+                    elif "ppt" in output_lower:
+                        content_type = "ppt"
+                    elif "html" in output_lower:
+                        content_type = "html"
+                    elif "markdown" in output_lower or "md" in output_lower:
+                        content_type = "md"
+                    elif "json" in output_lower:
+                        content_type = "json"
+                    else:
+                        content_type = "document"
+                    tool_args_triggered = {
+                        "task": description,
+                        "content_type": content_type,
+                        "content": agent_result,
+                    }
                     tool_call_result = {"tool_name": tool_name_triggered, "tool_args": tool_args_triggered}
-                    history_log.append(f"tool_trigger: 任务{next_idx}触发content:generate, content_type={content_type}")
+                    history_log.append(
+                        f"tool_trigger: 任务{next_idx}触发content:generate, "
+                        f"content_type={content_type}, content_len={len(str(agent_result))}"
+                    )
                 elif need_plot:
                     tool_name_triggered = "algo:plot"
                     chart_type = "bar"

@@ -818,6 +818,146 @@ async def _exec_rag_search(args: dict[str, Any]) -> dict[str, Any]:
         )
 
 
+def _content_generate_type_to_format(content_type: str) -> tuple[str, str]:
+    """content:generate 的 content_type → (扩展名, 格式族)
+
+    P5: 通用内容落地 —— agent 生成的正文不依赖 Electron 也能落盘。
+    格式族决定写文件策略: word→save_word_document(.docx→.rtf兜底), 其余→utf-8 文本。
+    """
+    ct = (content_type or "").strip().lower()
+    mapping = {
+        "word": (".docx", "word"),
+        "docx": (".docx", "word"),
+        "document": (".docx", "word"),
+        "html": (".html", "html"),
+        "htm": (".html", "html"),
+        "md": (".md", "md"),
+        "markdown": (".md", "md"),
+        "json": (".json", "json"),
+        "txt": (".txt", "txt"),
+        "text": (".txt", "txt"),
+        "article": (".md", "article"),
+        "code": (".txt", "code"),
+        "python": (".py", "code"),
+        "py": (".py", "code"),
+        "ppt": (".ppt", "ppt"),   # 骨架: 后续可升级 python-pptx 生成真 .pptx
+        "pptx": (".pptx", "ppt"),
+    }
+    if ct in mapping:
+        return mapping[ct]
+    # 未知类型回退为 .txt
+    return (".txt", "txt")
+
+
+def _save_content_file(path: str, content: str, fmt: str) -> tuple[str | None, str | None]:
+    """按格式族写文件。word 走 docx(失败回退 rtf)，其余 utf-8 文本。"""
+    if fmt == "word":
+        try:
+            from app.api.content_generator import save_word_document
+            return save_word_document(path, content)
+        except Exception as e:  # 极端情况: 用户环境无 python-docx 也允许回退 rtf
+            try:
+                from app.api.content_generator import _build_simple_rtf
+                rtf_path = path + ".rtf"
+                dir_path = os.path.dirname(rtf_path)
+                if dir_path:
+                    os.makedirs(dir_path, exist_ok=True)
+                with open(rtf_path, "w", encoding="utf-8") as f:
+                    f.write(_build_simple_rtf(content, os.path.basename(path)))
+                return rtf_path, None
+            except Exception as e2:
+                return None, f"save_word_document 失败且 rtf 回退也失败: {e} / {e2}"
+    dir_path = os.path.dirname(path)
+    if dir_path:
+        os.makedirs(dir_path, exist_ok=True)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        return path, None
+    except Exception as e:
+        return None, str(e)
+
+
+async def _exec_content_generate(args: dict[str, Any]) -> dict[str, Any]:
+    """P5: content:generate 服务端本地实现 —— 不依赖 Electron, 支持多格式落地。
+
+    此前 content:generate 无服务端分支, 一律走 Electron(9000);
+    Electron 未启动时必然 ClientConnectorError → ok=False, 导致
+    「LLM 总结 → 保存为 Word/HTML」的纵向通路断裂。修复后:
+    - content 参数存在 → 直接把正文落盘(agent 步骤刚生成的 agent_result 由此传入)
+    - content 缺失 → 回退用 task 描述执行本地文件写入(内容为空时返回结构化错误)
+    - content_type 分发 word/docx/document → .docx, html/md/json/txt/... → 对应文本
+    """
+    task = str(args.get("task") or "")
+    content_type = str(args.get("content_type") or "document")
+    title = str(args.get("title") or "")
+    content = args.get("content")
+    output_path = args.get("output_path") or ""
+
+    if content is None or str(content).strip() == "":
+        return _wrap_raw_result({
+            "ok": False,
+            "error": "content:generate 本地分支需要 content 参数(agent 步骤产出的正文)",
+            "hint": "graph 工具触发链应把 agent_result 注入 tool_args['content']",
+        }, tool_name="content:generate")
+
+    ext, fmt = _content_generate_type_to_format(content_type)
+
+    # 输出路径: 显式 output_path 优先; 否则 cwd/output/ 下按格式+时间戳生成
+    if output_path:
+        out_dir = os.path.dirname(output_path) or "."
+        os.makedirs(out_dir, exist_ok=True)
+        out_path = output_path
+        if not out_path.lower().endswith(ext):
+            out_path = out_path + ext
+    else:
+        import datetime as _dt
+        out_dir = os.path.join(os.getcwd(), "output")
+        os.makedirs(out_dir, exist_ok=True)
+        safe_title = "".join(c for c in (title or task)[:40] if c not in '\\/:*?"<>|') or "document"
+        out_path = os.path.join(out_dir, f"{safe_title}_{_dt.datetime.now():%Y%m%d_%H%M%S}{ext}")
+
+    path, err = _save_content_file(out_path, str(content), fmt)
+    if path is None:
+        return _wrap_raw_result({
+            "ok": False,
+            "error": f"content:generate 本地写入失败: {err}",
+            "content_type": content_type,
+        }, tool_name="content:generate")
+
+    size = 0
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        pass
+
+    # 检查文件头: docx 应为 PK(zip)/doc 应为 D0CF; html/md/txt 应包含内容
+    ftype = "unknown"
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4)
+        if head[:2] == b"PK":
+            ftype = "zip/docx"
+        elif head[:4] in (b"D0CF", b"\xff\xd8\xff\xe0"):
+            ftype = "binary"
+        elif head and not any(b > 127 for b in head):
+            ftype = "text"
+    except OSError:
+        pass
+
+    return _wrap_raw_result({
+        "ok": True,
+        "path": path,
+        "exists": True,
+        "size": size,
+        "format": fmt,
+        "ext": ext,
+        "file_type": ftype,
+        "content_length": len(str(content)),
+        "message": f"内容已保存为 {fmt} 文件: {path}",
+    }, tool_name="content:generate")
+
+
 async def _exec_ocr_screen(args: dict[str, Any]) -> dict[str, Any]:
     """
     ocr_screen 服务端实现：对截图执行OCR文字识别
@@ -1042,6 +1182,16 @@ async def _execute_single_tool(name: str, args: dict[str, Any]) -> dict[str, Any
     # ===== 0-ocr. ocr_screen 服务端OCR识别（不经过 Electron）=====
     if name == "ocr_screen":
         return await _exec_ocr_screen(args)
+
+    # ===== 0-content. content:generate 服务端通用内容落地（不经过 Electron）=====
+    # P5: 此前 content:generate 无服务端分支 → 走 Electron(9000), Electron 未启动
+    #     必然 ClientConnectorError → 「LLM总结→保存Word/HTML」纵向通路断裂。
+    #     现提供本地多格式落地: word/docx/.docx, html/md/json/txt/py → 对应文件。
+    #     LLM 产出的正文经 nodes.py 工具触发链注入 tool_args["content"]。
+    #     ⚠️ Electron 侧同名工具仍是「生成+打开」超集; 服务端本地分支仅做落盘,
+    #        两者不冲突(本地分支在 Electron 之前命中, 提供无 Electron 可用性)。
+    if name == "content:generate":
+        return await _exec_content_generate(args)
 
     if original_name == "systemControl":
         action = args.get("action", "")

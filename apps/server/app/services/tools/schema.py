@@ -169,15 +169,17 @@ TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "content:generate",
-            "description": "生成文章、代码、文档、网页等内容。task描述任务，content_type指定类型（html/python/word/document/code），auto_open生成后自动打开。",
+            "description": "生成文章、代码、文档、网页等内容。task描述任务，content_type指定类型（html/python/word/document/code/md/markdown/json/txt），auto_open生成后自动打开。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "task": {"type": "string", "description": "生成任务描述，如 '登录页面'、'毕业论文'"},
-                    "content_type": {"type": "string", "enum": ["html", "python", "word", "document", "code", "article"], "description": "内容类型"},
+                    "content_type": {"type": "string", "enum": ["html", "python", "word", "document", "code", "article", "md", "markdown", "json", "txt"], "description": "内容类型"},
                     "theme": {"type": "string", "description": "主题或领域"},
                     "style": {"type": "string", "description": "风格，如 '现代'、'简约'"},
                     "length": {"type": "string", "enum": ["短", "中", "长"], "description": "长度"},
+                    "title": {"type": "string", "description": "文档标题（可选）"},
+                    "content": {"type": "string", "description": "正文内容（P5: agent 步骤产出的正文，服务端本地落盘用）"},
                     "output_path": {"type": "string", "description": "输出文件路径（可选）"},
                     "auto_open": {"type": "boolean", "default": True, "description": "生成后自动打开文件"}
                 },

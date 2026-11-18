@@ -23,7 +23,7 @@ class ContentGenAgent(SubAgentBase):
             },
             "content_type": {
                 "type": "string",
-                "enum": ["html", "python", "word", "document", "code", "article"],
+                "enum": ["html", "python", "word", "document", "code", "article", "md", "markdown", "json", "txt"],
                 "description": "内容类型",
             },
             "theme": {"type": "string", "description": "主题"},

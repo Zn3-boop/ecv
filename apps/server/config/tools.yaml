@@ -130,13 +130,19 @@ tool_list:
     defer_loading: true
 
   - name: "content:generate"
-    description: "生成文章、代码、文档等内容"
+    description: "生成文章、代码、文档等内容并落地为文件（word/docx/html/md/json/txt 等）"
     input_schema:
       type: object
       properties:
         task:
           type: string
         content_type:
+          type: string
+        title:
+          type: string
+        content:
+          type: string
+        output_path:
           type: string
     alwaysLoad: false
     defer_loading: true

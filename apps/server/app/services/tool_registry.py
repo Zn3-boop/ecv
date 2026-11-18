@@ -286,10 +286,12 @@ class ToolRegistry:
                     "type": "object",
                     "properties": {
                         "task": {"type": "string", "description": "生成任务描述"},
-                        "content_type": {"type": "string", "description": "内容类型：html/python/word/ppt/document/code", "enum": ["html", "python", "word", "ppt", "document", "code", "article"]},
+                        "content_type": {"type": "string", "description": "内容类型：html/python/word/ppt/document/code/md/markdown/json/txt", "enum": ["html", "python", "word", "ppt", "document", "code", "article", "md", "markdown", "json", "txt"]},
                         "theme": {"type": "string", "description": "主题"},
                         "style": {"type": "string", "description": "风格"},
                         "length": {"type": "string", "description": "长度：短/中/长"},
+                        "title": {"type": "string", "description": "文档标题（可选，Word/HTML 使用）"},
+                        "content": {"type": "string", "description": "正文内容（P5: agent 步骤产出的正文，服务端本地落盘用）"},
                         "output_path": {"type": "string", "description": "输出路径（可选）"},
                     },
                     "required": ["task"],
