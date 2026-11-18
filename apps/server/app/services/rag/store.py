@@ -67,9 +67,16 @@ class DualIndexStore:
         if self._embedding_model is None:
             try:
                 from sentence_transformers import SentenceTransformer
-                model_name = os.getenv("RAG_EMBEDDING_MODEL", "all-MiniLM-L6-v2")
+                # ⚠️ P3: 本地模型优先, 避免每次在线下载 huggingface.co(本环境 SSL 证书失败)
+                # 自动降级为 offline 加载; 仅当本地 models/all-MiniLM-L6-v2 不存在时回退在线仓库名。
+                local_default = os.path.abspath(
+                    os.path.join(os.path.dirname(__file__), "..", "..", "..", "models", "all-MiniLM-L6-v2")
+                )
+                model_name = os.getenv("RAG_EMBEDDING_MODEL", "")
+                if not model_name:
+                    model_name = local_default if os.path.isdir(local_default) else "all-MiniLM-L6-v2"
                 offline = os.getenv("RAG_EMBEDDING_OFFLINE", "false").lower() in ("true", "1", "yes")
-                if offline:
+                if offline or os.path.isabs(model_name):
                     os.environ["TRANSFORMERS_OFFLINE"] = "1"
                     os.environ["HF_HUB_OFFLINE"] = "1"
                 self._embedding_model = SentenceTransformer(model_name)
