@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -429,21 +430,40 @@ class TestWriteSystemDir:
         assert "系统目录" in result["last_error"]
         assert result["error_type"] == ERROR_TYPE_SECURITY
 
-    def test_write_to_workspace_passes(self):
+    def test_write_to_workspace_passes(self, monkeypatch):
+        """沙箱根配置为工作区（D:\\workspace）时，该目录内绝对路径放行。
+
+        契约调整：工作区不再是"隐含硬编码"，而是显式配置的沙箱根，
+        这才符合"白名单只声明合法域"的原则。
+        """
         from app.services.graph.checkers import guard_pre_check_node
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", r"D:\workspace")
         state = init_state("")
         state["tool_name"] = "content:generate"
         state["tool_args"] = {"task": "写脚本", "output_path": r"D:\workspace\out.py"}
         result = guard_pre_check_node(state)
         assert result == {}
 
-    def test_write_to_my_documents_passes(self):
+    def test_write_to_my_documents_passes(self, monkeypatch):
+        """沙箱根配置为用户文档目录时放行（"工作区=我的文档"的部署形态）。"""
         from app.services.graph.checkers import guard_pre_check_node
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", r"C:\Users\alice\Documents")
         state = init_state("")
         state["tool_name"] = "content:generate"
         state["tool_args"] = {"task": "写文档", "output_path": r"C:\Users\alice\Documents\report.md"}
         result = guard_pre_check_node(state)
         assert result == {}
+
+    def test_write_outside_configured_workspace_blocked(self, monkeypatch):
+        """配置了沙箱根后，工作区外的绝对路径必须拦截（白名单的必然结论）。"""
+        from app.services.graph.checkers import guard_pre_check_node
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", r"D:\workspace")
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"task": "写脚本", "output_path": r"D:\other\out.py"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert result["error_type"] == ERROR_TYPE_SECURITY
 class TestApprovalRouting:
     """审批路由固化：high 风险工具调用在不同 interrupt 配置下的行为（审查点 3）。
 
@@ -703,10 +723,12 @@ class TestMemoryStore:
 class TestMetrics:
     def test_counter_increments(self):
         from app.services.graph.metrics import inc_counter, get_all_counters
+        # 差值断言：计数器是模块级全局状态，绝对断言会被同进程内的其它用例污染
+        before = get_all_counters().get("test_counter", 0)
         inc_counter("test_counter")
         inc_counter("test_counter")
         counters = get_all_counters()
-        assert counters.get("test_counter") == 2
+        assert counters.get("test_counter") == before + 2
 
     def test_duration_observed(self):
         from app.services.graph.metrics import observe_duration, get_all_histograms
@@ -1105,9 +1127,175 @@ class TestPathTraversalGuard:
         assert "路径穿越" in result["error"]
 
     def test_executor_passes_in_workspace_absolute_path(self):
+        """沙箱根内的绝对路径必须放行。
+
+        契约调整：不再硬编码 D:\\workspace，改为"以当前沙箱根为准"，
+        这样沙箱根可配置（GRAPH_SANDBOX_ROOT / security.yaml），测试也不会因盘符变化失效。
+        """
+        from app.services.graph.checkers import get_sandbox_root
         from app.services.tools.executor import _guard_pre_check
+        target = os.path.join(get_sandbox_root(), "out.txt")
+        result = _guard_pre_check("content:generate", {"output_path": target})
+        assert result is None
+
+
+class TestSandboxRoot:
+    """缺陷1根治：写工具目标必须落在沙箱根内（realpath + commonpath 白名单）。
+
+    沙箱根来源优先级：GRAPH_SANDBOX_ROOT > security.yaml: sandbox_root > 进程工作目录。
+    只对落盘型工具（content:generate / algo:plot / image:screenshot）生效；
+    ide:launch 这类启动工具的 path 指向可执行文件，不受限制。
+    """
+
+    def _sandbox(self, tmp_path):
+        sb = tmp_path / "workspace"
+        sb.mkdir()
+        return sb
+
+    def test_is_within_sandbox_unit(self, tmp_path, monkeypatch):
+        from app.services.graph.checkers import _is_within_sandbox
+        sb = self._sandbox(tmp_path)
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", str(sb))
+        ok, why = _is_within_sandbox(str(sb / "a" / "b.txt"))
+        assert ok is True and why == "ok"
+        ok2, why2 = _is_within_sandbox(str(tmp_path / "escape.txt"))
+        assert ok2 is False and why2 == "outside_sandbox"
+
+    def test_relative_path_resolves_inside_sandbox(self, tmp_path, monkeypatch):
+        from app.services.graph.checkers import _is_within_sandbox
+        sb = self._sandbox(tmp_path)
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", str(sb))
+        ok, why = _is_within_sandbox("screenshots/shot.png")
+        assert ok is True and why == "ok"
+
+    def test_double_encoded_traversal_escape_detected(self, tmp_path, monkeypatch):
+        """多重编码 + 相对路径逃逸，规范化后仍判为越界。"""
+        from app.services.graph.checkers import _is_within_sandbox
+        sb = self._sandbox(tmp_path)
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", str(sb))
+        ok, why = _is_within_sandbox("%252e%252e%252fx.txt")
+        assert ok is False and why == "outside_sandbox"
+
+    def test_guard_blocks_outside_sandbox_write(self, tmp_path, monkeypatch):
+        from app.services.graph.checkers import guard_pre_check_node
+        sb = self._sandbox(tmp_path)
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", str(sb))
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"output_path": str(tmp_path / "outside.txt")}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "工作区" in result["last_error"]
+        assert result["error_type"] == ERROR_TYPE_SECURITY
+
+    def test_guard_passes_inside_sandbox_write(self, tmp_path, monkeypatch):
+        from app.services.graph.checkers import guard_pre_check_node
+        sb = self._sandbox(tmp_path)
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", str(sb))
+        state = init_state("")
+        state["tool_name"] = "image:screenshot"
+        state["tool_args"] = {"output_path": str(sb / "shots" / "a.png")}
+        assert guard_pre_check_node(state) == {}
+
+    def test_executor_blocks_outside_sandbox_absolute_path(self, tmp_path, monkeypatch):
+        """不含 .. 的绝对路径越界，只能靠归属判断拦截（特征匹配抓不到）。"""
+        from app.services.tools.executor import _guard_pre_check
+        sb = self._sandbox(tmp_path)
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", str(sb))
+        result = _guard_pre_check("content:generate", {"output_path": str(tmp_path / "outside.txt")})
+        assert result is not None
+        assert result["error_type"] == "security"
+        assert "工作区" in result["error"]
+
+    def test_executor_passes_when_sandbox_root_is_d_drive(self, monkeypatch):
+        """沙箱根可指向 D 盘工作区：该目录下的绝对路径放行。"""
+        from app.services.tools.executor import _guard_pre_check
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", "D:\\workspace")
         result = _guard_pre_check("content:generate", {"output_path": "D:\\workspace\\out.txt"})
         assert result is None
+
+    def test_executor_blocks_other_drive(self, monkeypatch):
+        """跨盘符必然越界（commonpath 抛 ValueError → different_drive）。"""
+        from app.services.tools.executor import _guard_pre_check
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", "D:\\workspace")
+        result = _guard_pre_check("content:generate", {"output_path": "C:\\Temp\\x.txt"})
+        assert result is not None
+        assert result["error_type"] == "security"
+
+    def test_launcher_tools_not_sandbox_limited(self, tmp_path, monkeypatch):
+        """启动类工具（ide:launch）的 path 指向可执行文件，不受沙箱根限制。"""
+        from app.services.tools.executor import _guard_pre_check
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", str(tmp_path))
+        result = _guard_pre_check("ide:launch", {"path": "C:\\Program Files\\Code\\Code.exe"})
+        assert result is None
+
+
+class TestGuardHardening:
+    """P0 加固回归：多重编码/全角逃逸、参数长度上限、安全事件埋点。"""
+
+    def test_double_encoded_traversal_blocked(self):
+        """%252e%252e%252f 三重编码解码后应还原为 ../ 并被拦截。"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"output_path": "%252e%252e%252fetc%252fpasswd"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "路径穿越" in result["last_error"]
+        assert result["error_type"] == ERROR_TYPE_SECURITY
+
+    def test_fullwidth_slash_traversal_blocked(self):
+        """全角 ．．／ 经 NFKC 归一后等价 ../，应被拦截。"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "image:screenshot"
+        state["tool_args"] = {"output_path": "．．／etc/passwd"}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert result["error_type"] == ERROR_TYPE_SECURITY
+
+    def test_overlong_path_arg_blocked(self):
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"output_path": "a" * 5000}
+        result = guard_pre_check_node(state)
+        assert result.get("last_error")
+        assert "超长" in result["last_error"]
+
+    def test_overlong_text_arg_not_blocked_by_length(self):
+        """正文类参数（非路径/URL key）不受 4096 路径上限约束。"""
+        from app.services.graph.checkers import guard_pre_check_node
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"content": "正" * 5000}
+        result = guard_pre_check_node(state)
+        assert result == {}
+
+    def test_block_records_security_metric(self):
+        """拦截必须写入 graph_security_blocked_total{reason}，供告警面板聚合。"""
+        from app.services.graph.checkers import guard_pre_check_node
+        from app.services.graph.metrics import get_all_counters
+        state = init_state("")
+        state["tool_name"] = "content:generate"
+        state["tool_args"] = {"output_path": "../escape.txt"}
+        guard_pre_check_node(state)
+        counters = get_all_counters()
+        key = "graph_security_blocked_total{reason=path_traversal}"
+        assert counters.get(key, 0) >= 1
+
+    def test_executor_double_encoded_traversal_blocked(self):
+        from app.services.tools.executor import _guard_pre_check
+        result = _guard_pre_check("content:generate", {"output_path": "%252e%252e%252fevil.txt"})
+        assert result is not None
+        assert result["error_type"] == "security"
+        assert "路径穿越" in result["error"]
+
+    def test_executor_overlong_path_arg_blocked(self):
+        from app.services.tools.executor import _guard_pre_check
+        result = _guard_pre_check("content:generate", {"output_path": "a" * 5000})
+        assert result is not None
+        assert "超长" in result["error"]
 
 
 class TestBuildInvokeConfigTraceId:

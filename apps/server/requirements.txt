@@ -33,7 +33,7 @@ onnxruntime>=1.26,<2.0         # installed 1.26.0 (app/services/yolo/service.py)
 ollama>=0.4,<1.0
 
 # Tools
-filelock>=3.13,<4.0           # installed 3.29.0 (graph memory store top-level import)
+filelock>=3.13,<4.0           # installed 3.29.0 (MemoryStore 已迁 SQLite，保留兼容其它工具链/间接依赖)
 python-multipart>=0.0.9,<1.0   # installed 0.0.28
 python-docx>=1.1,<2.0          # installed 1.2.0
 

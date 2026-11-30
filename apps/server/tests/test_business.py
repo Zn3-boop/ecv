@@ -145,11 +145,22 @@ class TestSignalPersistence:
             related_keys=["k1"],
             detail="test conflict",
         )
-        signal_file = os.path.join(self.tmp_dir, "signals", "signals.json")
-        assert os.path.exists(signal_file)
-        with open(signal_file, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        assert sig_id in data
+        # 迁移到 SQLite 后，信号持久化在 memory_signal 表（与记忆同库：tmp_dir/memory_store.db）
+        import sqlite3
+        db_path = store.store.db_path
+        assert os.path.exists(db_path)
+        conn = sqlite3.connect(db_path)
+        try:
+            row = conn.execute(
+                "SELECT signal_id, status, related_keys FROM memory_signal WHERE signal_id=?",
+                (sig_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        assert row is not None
+        assert row[0] == sig_id
+        assert row[1] == "open"
+        assert json.loads(row[2]) == ["k1"]
 
     def test_signal_survives_restart(self):
         store1 = self._make_governing_store()

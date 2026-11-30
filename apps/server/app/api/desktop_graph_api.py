@@ -131,7 +131,8 @@ async def fork_checkpoint(req: ForkCheckpointRequest):
 @app.post("/desktop/governor/full-scan")
 async def governor_full_scan(req: FullScanRequest):
     store = get_governing_store()
-    res = store.full_scan(user_id=req.user_id)
+    # full_scan 是重IO(遍历所有json+写信号文件)，丢线程池避免阻塞事件循环
+    res = await store.afull_scan(user_id=req.user_id)
     return {"success": True, **res}
 
 
@@ -153,7 +154,7 @@ async def list_signals(
 @app.patch("/desktop/governor/signals/{signal_id}")
 async def patch_signal(signal_id: str, body: SignalPatchRequest):
     store = get_governing_store()
-    ok = store.update_signal_status(
+    ok = await store.aupdate_signal_status(
         sig_id=signal_id,
         status=body.status,
         owner=body.owner,
@@ -168,7 +169,7 @@ async def patch_signal(signal_id: str, body: SignalPatchRequest):
 @app.post("/desktop/governor/signals/{signal_id}/ack")
 async def signal_ack(signal_id: str, body: SignalAckRequest):
     store = get_governing_store()
-    ok = store.update_signal_status(
+    ok = await store.aupdate_signal_status(
         sig_id=signal_id,
         status="processing",
         owner=body.owner,
@@ -186,7 +187,7 @@ async def signal_ack(signal_id: str, body: SignalAckRequest):
 @app.post("/desktop/governor/signals/{signal_id}/resolve")
 async def signal_resolve(signal_id: str, body: SignalResolveRequest):
     store = get_governing_store()
-    ok = store.update_signal_status(
+    ok = await store.aupdate_signal_status(
         sig_id=signal_id,
         status="resolved",
         owner=body.owner,

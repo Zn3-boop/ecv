@@ -965,12 +965,12 @@ async def memory_persist_node(state: AgentState) -> dict[str, Any]:
         user_id = state.get("user_id") or state.get("session_id", "default")
 
         try:
-            store.put_evidence_a(user_id, raw_query, tool_result, trace_id)
+            await store.aput_evidence_a(user_id, raw_query, tool_result, trace_id)
             args_hash = hashlib.sha256(str(tool_args).encode()).hexdigest()[:16]
-            store.put_evidence_b(user_id, tool_name, args_hash, tool_result, trace_id)
+            await store.aput_evidence_b(user_id, tool_name, args_hash, tool_result, trace_id)
 
             ts = int(time.time() * 1000)
-            store.put(
+            await store.aput(
                 user_id,
                 key=f"user_utterance_C_{ts}",
                 value={"raw_query": raw_query, "trace_id": trace_id},
@@ -985,7 +985,7 @@ async def memory_persist_node(state: AgentState) -> dict[str, Any]:
                 if state.get(k) not in (None, "", [])
             }
             if model_inference:
-                store.put(
+                await store.aput(
                     user_id,
                     key=f"model_inference_D_{ts}",
                     value=model_inference,
@@ -998,7 +998,7 @@ async def memory_persist_node(state: AgentState) -> dict[str, Any]:
             completion_evidence = state.get("completion_evidence", {}) or {}
             task_verified = bool(state.get("task_verified", False))
             if completion_evidence:
-                store.put(
+                await store.aput(
                     user_id,
                     key=f"task_verification_C_{ts}",
                     value={
@@ -1072,30 +1072,30 @@ async def governor_scan_node(state: AgentState) -> dict[str, Any]:
         user_id = state.get("session_id", "default")
         scan_res = None
         try:
-            open_signals = mem_store.get_open_signals(user_id)
+            open_signals = await mem_store.aget_open_signals(user_id)
             if open_signals:
                 logger.info(f"Governor: 发现 {len(open_signals)} 个待处理校正信号")
                 for sig in open_signals[:3]:
                     sig_id = sig.get("signal_id", "")
-                    mem_store.update_signal_status(sig_id, SIGNAL_STATUS_PROCESSING, owner="governor", comment="自动认领处理")
+                    await mem_store.aupdate_signal_status(sig_id, SIGNAL_STATUS_PROCESSING, owner="governor", comment="自动认领处理")
                     sig_type = sig.get("signal_type", "")
                     if sig_type == "pollution":
                         related = sig.get("related_keys", [])
                         for rk in related:
-                            mem_store.delete(user_id, rk)
-                        mem_store.update_signal_status(sig_id, SIGNAL_STATUS_RESOLVED, owner="governor", comment="污染记忆已清除")
+                            await mem_store.adelete(user_id, rk)
+                        await mem_store.aupdate_signal_status(sig_id, SIGNAL_STATUS_RESOLVED, owner="governor", comment="污染记忆已清除")
                         logger.info(f"Governor: 处理污染信号 {sig_id}, 清除 {len(related)} 条记忆")
                     elif sig_type == "conflict":
-                        mem_store.update_signal_status(sig_id, SIGNAL_STATUS_RESOLVED, owner="governor", comment="冲突信号已标记")
+                        await mem_store.aupdate_signal_status(sig_id, SIGNAL_STATUS_RESOLVED, owner="governor", comment="冲突信号已标记")
                         logger.info(f"Governor: 处理冲突信号 {sig_id}")
                     else:
-                        mem_store.update_signal_status(sig_id, SIGNAL_STATUS_RESOLVED, owner="governor", comment="未知信号类型，直接关闭")
+                        await mem_store.aupdate_signal_status(sig_id, SIGNAL_STATUS_RESOLVED, owner="governor", comment="未知信号类型，直接关闭")
 
             if trigger == "full":
-                scan_res = mem_store.full_scan(user_id=user_id)
+                scan_res = await mem_store.afull_scan(user_id=user_id)
                 inc_counter("governor_full_scan_total")
             elif trigger == "light":
-                scan_res = mem_store.put_memory(user_id, "governor_light_scan", {"trigger": "light"}, evidence_level="C", source="governor_light_scan")
+                scan_res = await mem_store.aput_memory(user_id, "governor_light_scan", {"trigger": "light"}, evidence_level="C", source="governor_light_scan")
                 inc_counter("governor_light_scan_total")
             if scan_res and (len(scan_res.get("conflict", [])) > 0 or len(scan_res.get("expired", [])) > 0):
                 inc_counter("governor_signal_generated_total")
@@ -1120,7 +1120,7 @@ async def supervisor_diagnose_node(state: AgentState) -> dict[str, Any]:
             if enable_auto and trace_id and last_error:
                 elow = last_error.lower()
                 if any(k in elow for k in ("intent", "route", "confidence")):
-                    sig_id = mem_store.generate_correction_signal(user_id, "pollution", [], f"Supervisor诊断 trace_id={trace_id},err={last_error}")
+                    sig_id = await mem_store.agenerate_correction_signal(user_id, "pollution", [], f"Supervisor诊断 trace_id={trace_id},err={last_error}")
                     inc_counter("supervisor_diagnose_signal_total")
             return {"correction_signal_id": sig_id, "correction_signal_status": "open" if sig_id else "", "diagnose_trigger": False}
         except Exception as e:
@@ -1196,7 +1196,7 @@ async def rewrite_agent_input_node(state: AgentState) -> dict[str, Any]:
 
         except _asyncio.TimeoutError:
             NodeMetrics.count_correction_timeout()
-            sig_id = mem_store.generate_correction_signal(
+            sig_id = await mem_store.agenerate_correction_signal(
                 user_id=user_id,
                 signal_type="pollution",
                 related_keys=[],
@@ -1213,7 +1213,7 @@ async def rewrite_agent_input_node(state: AgentState) -> dict[str, Any]:
 
         except Exception as e:
             logger.exception(f"rewrite_agent_input_node exception {e}")
-            sig_id = mem_store.generate_correction_signal(
+            sig_id = await mem_store.agenerate_correction_signal(
                 user_id=user_id,
                 signal_type="pollution",
                 related_keys=[],

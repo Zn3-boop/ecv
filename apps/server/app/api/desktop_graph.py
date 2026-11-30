@@ -196,7 +196,8 @@ async def governor_full_scan(req: FullScanRequest):
     from app.services.graph.memory_store import get_governing_store
 
     store = get_governing_store()
-    scan_res = store.full_scan(user_id=req.user_id)
+    # full_scan 是重IO(遍历所有json+写信号文件)，丢线程池避免阻塞事件循环
+    scan_res = await store.afull_scan(user_id=req.user_id)
     return {
         "success": True,
         "conflict": scan_res["conflict"],
@@ -221,7 +222,7 @@ async def patch_signal(signal_id: str, body: SignalPatchRequest):
     from app.services.graph.memory_store import get_governing_store
 
     store = get_governing_store()
-    ok = store.update_signal_status(
+    ok = await store.aupdate_signal_status(
         sig_id=signal_id,
         status=body.status,
         owner=body.owner,

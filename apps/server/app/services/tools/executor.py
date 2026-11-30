@@ -7,6 +7,7 @@ import os
 import re
 import struct
 import time
+import unicodedata
 from typing import Any
 
 try:
@@ -193,6 +194,78 @@ _EXEC_FILE_WRITE_TOOLS = ("content:generate", "algo:plot", "image:screenshot", "
 # URL 型参数 key 特征（跳过 shell 元字符检查，改做 SSRF 检查）
 _EXEC_URL_KEY_HINTS = ("url", "link", "endpoint", "uri", "href", "site", "callback", "webhook")
 _EXEC_SYSTEM_DIRS = ("windows", "system32", "syswow64", "system")
+# P0 参数形状校验：路径/URL 类参数上限；其余字符串宽松上限（正文类参数可能是长文本）
+_EXEC_MAX_PATH_ARG_LENGTH = 4096
+_EXEC_MAX_ARG_LENGTH = 200_000
+# 落盘型工具：输出路径必须落在沙箱根内（与 graph guard 的 _SANDBOX_WRITE_TOOLS 保持一致）
+_EXEC_SANDBOX_WRITE_TOOLS = ("content:generate", "algo:plot", "image:screenshot")
+
+
+def _exec_record_block(reason: str) -> None:
+    """安全拦截埋点：与 graph guard 共用 graph_security_blocked_total{reason} 指标。"""
+    try:
+        from app.services.graph.metrics import inc_counter
+
+        inc_counter("graph_security_blocked_total", labels={"reason": reason})
+    except Exception:  # 埋点失败不影响拦截
+        pass
+
+
+def _exec_decode_deep(value: str, rounds: int = 3) -> str:
+    """反复 URL 解码直到稳定，切断 %252e%252e -> %2e%2e -> .. 的多重编码链。"""
+    cur = value
+    for _ in range(rounds):
+        try:
+            nxt = urllib.parse.unquote(cur)
+        except Exception:
+            break
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _exec_find_path_traversal(value: str) -> list[str]:
+    """路径穿越检测：字面变体 → 多重解码 → 规范化后判断相对路径是否逃出根。"""
+    if not value:
+        return []
+    found: list[str] = []
+    raw_or_decoded = value
+    if "../" in value or "..\\" in value:
+        found.append("../ 或 ..\\")
+    else:
+        decoded = _exec_decode_deep(value)
+        if "../" in decoded or "..\\" in decoded:
+            found.append(f"URL编码{decoded}")
+            raw_or_decoded = decoded
+    if found:
+        return found
+    # 规范化兜底：全角斜杠、重复斜杠、多重编码等特征匹配抓不到的变体
+    try:
+        norm_src = unicodedata.normalize("NFKC", raw_or_decoded)
+    except Exception:
+        norm_src = raw_or_decoded
+    norm_src = norm_src.replace("/", os.sep).replace("\\", os.sep)
+    try:
+        norm = os.path.normpath(norm_src)
+    except (OSError, ValueError):
+        return ["无法规范化"]
+    if not os.path.isabs(norm) and (norm == ".." or norm.startswith(".." + os.sep)):
+        found.append("规范化逃逸")
+    return found
+
+
+def _exec_is_within_sandbox(path: str) -> tuple[bool, str]:
+    """复用 graph guard 的沙箱归属实现，避免两处规则漂移（单一收口）。
+
+    导入失败时保守放行：graph 层 guard 仍会兜底，不该因为 import 问题阻断工具执行。
+    """
+    try:
+        from app.services.graph.checkers import _is_within_sandbox
+
+        return _is_within_sandbox(path)
+    except Exception:
+        return True, "guard_unavailable"
 
 
 def _exec_is_url_like_key(key: str) -> bool:
@@ -313,11 +386,27 @@ def _guard_pre_check(tool: str, params: dict[str, Any]) -> dict[str, Any] | None
             continue
 
         is_url_val = _exec_is_url_like_key(key) or _is_url_value(value)
+        _k = (key or "").lower()
+        _is_path_key = _k in ("out", "src", "image", "script") or any(
+            h in _k for h in ("path", "file", "dir", "folder")
+        )
+        # P0 形状校验：路径/URL 类参数限长，防超长参数打爆正则回溯与日志写入
+        _limit = _EXEC_MAX_PATH_ARG_LENGTH if (_is_path_key or is_url_val) else _EXEC_MAX_ARG_LENGTH
+        if len(value) > _limit:
+            _exec_record_block("arg_too_long")
+            return {
+                "error": f"参数 {key} 超长({len(value)}>{_limit}字符)，已拦截",
+                "error_type": "business",
+                "blocked": True,
+                "suggestion": f"请缩短参数 {key} 后重试",
+            }
+
         # 仅"由 HTTP 客户端消费"的工具豁免 shell 元字符（& 是合法查询分隔符）
         # ⚠️ app:launch 的 url 会进入 cmd /c start（desktop-executor.cjs），必须保留元字符检查防命令注入
         http_consumed = tool in ("network:request", "browser:execute")
         if is_url_val or tool in ("network:request", "browser:search", "browser:execute"):
             if _exec_is_ssrf_url(value):
+                _exec_record_block("ssrf")
                 return {
                     "error": f"参数 {key} 指向本地/内网地址，SSRF风险，已拦截",
                     "error_type": "security",
@@ -327,33 +416,42 @@ def _guard_pre_check(tool: str, params: dict[str, Any]) -> dict[str, Any] | None
             if is_url_val and http_consumed:
                 continue  # HTTP 客户端消费的 URL：& 是合法查询分隔符，跳过元字符检查
 
-        # H10 类#2: 路径穿越 / 越界文件写入（含 URL 编码变体）
-        _k = (key or "").lower()
-        if _k in ("out", "src", "image", "script") or any(h in _k for h in ("path", "file", "dir", "folder")):
-            if ".." in value:
-                raw_hits = "..\\" in value or "../" in value
-                if not raw_hits:
-                    decoded = urllib.parse.unquote(value)
-                    raw_hits = "..\\" in decoded or "../" in decoded
-                if raw_hits:
-                    return {
-                        "error": f"参数 {key} 含路径穿越(..)，已拦截，越界写入风险",
-                        "error_type": "security",
-                        "blocked": True,
-                        "suggestion": f"参数 {key} 不允许包含 .. 逃逸路径，请使用工作区内绝对路径",
-                    }
+        # H10 类#2: 路径穿越 / 越界文件写入（含多重编码、全角斜杠、规范化逃逸）
+        if _is_path_key:
+            traversal = _exec_find_path_traversal(value)
+            if traversal:
+                _exec_record_block("path_traversal")
+                return {
+                    "error": f"参数 {key} 含路径穿越{traversal}，已拦截，越界写入风险",
+                    "error_type": "security",
+                    "blocked": True,
+                    "suggestion": f"参数 {key} 不允许包含 .. 逃逸路径，请使用工作区内绝对路径",
+                }
             # 写文件类工具禁止写入系统目录
             if tool in _EXEC_FILE_WRITE_TOOLS and _exec_is_system_dir(value):
+                _exec_record_block("system_dir")
                 return {
-                    "error": f"参数 {key} 指向系统目录，禁止写文件工具越界写入",
+                    "error": f"参数 {key} 指向系统目录，禁止写入",
                     "error_type": "security",
                     "blocked": True,
                     "suggestion": f"参数 {key} 不允许写入 Windows 系统目录，请使用用户目录",
                 }
+            # 落盘型工具：真实路径必须落在沙箱根内（realpath + commonpath 白名单）
+            if tool in _EXEC_SANDBOX_WRITE_TOOLS:
+                inside, why = _exec_is_within_sandbox(value)
+                if not inside:
+                    _exec_record_block("sandbox_escape")
+                    return {
+                        "error": f"参数 {key} 越出工作区({why})，禁止写入沙箱外路径",
+                        "error_type": "security",
+                        "blocked": True,
+                        "suggestion": f"参数 {key} 必须位于工作区（沙箱根）内，请使用相对路径或工作区内绝对路径",
+                    }
 
         for ch in _SHELL_METACHARS:
             if ch in value:
                 name = _SHELL_METACHAR_NAMES.get(ch, ch)
+                _exec_record_block("shell_metachar")
                 return {
                     "error": f"参数 {key} 含shell元字符({name})，已拦截，禁止重试",
                     "error_type": "security",

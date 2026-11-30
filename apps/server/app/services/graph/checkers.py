@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import time
+import unicodedata
 import urllib.parse
 from typing import Any
 
@@ -32,6 +33,76 @@ _PATH_KEY_HINTS = ("path", "file", "dir", "folder")
 _URL_KEY_HINTS = ("url", "link", "endpoint", "uri", "href", "site", "callback", "webhook")
 # 写文件类工具：output_path / path 禁止指向系统目录（防绝对路径直接写入 C:\Windows\... 等）
 _FILE_WRITE_TOOLS = ("content:generate", "algo:plot", "image:screenshot", "ide:launch")
+# 落盘型工具：输出路径必须落在沙箱根内（realpath + commonpath 白名单判定）。
+# 刻意不含 ide:launch —— 它的 path 指向 IDE 可执行文件/项目（常在 Program Files），不是落盘目标。
+_SANDBOX_WRITE_TOOLS = ("content:generate", "algo:plot", "image:screenshot")
+# 沙箱根默认值：进程工作目录（apps/server）。
+# 覆盖方式：GRAPH_SANDBOX_ROOT 环境变量 > security.yaml 的 sandbox_root > 本默认值。
+_SANDBOX_ROOT_DEFAULT = os.getcwd()
+# P0 参数形状校验：路径/URL 类参数上限（防超长参数打爆正则回溯与日志；Windows MAX_PATH 已远超 4096 不现实）
+MAX_PATH_ARG_LENGTH = 4096
+# 其余字符串参数宽松上限（正文类参数可能是长文本，仅防病态输入）
+MAX_ARG_LENGTH = 200_000
+# 安全拦截埋点的固定标签集（reason 必须收敛，禁止把用户输入拼进标签导致时间序列爆炸）
+GUARD_BLOCK_REASONS = (
+    "path_traversal",
+    "shell_metachar",
+    "ssrf",
+    "system_dir",
+    "sandbox_escape",
+    "arg_too_long",
+    "high_risk_ext",
+)
+
+
+def _record_guard_block(reason: str) -> None:
+    """安全拦截埋点：聚合计数（供告警面板）+ 结构化日志（供排障）。
+
+    指标 graph_security_blocked_total{reason} 已在 metrics.py 定义，此处是唯一埋点出口。
+    """
+    code = reason if reason in GUARD_BLOCK_REASONS else "other"
+    try:
+        inc_counter("graph_security_blocked_total", labels={"reason": code})
+    except Exception:  # 埋点失败绝不能影响拦截主流程
+        logger.debug("guard block metric failed: %s", reason)
+    logger.warning("[Guard] blocked: %s", reason)
+
+
+def _decode_deep(value: str, rounds: int = 3) -> str:
+    """反复 URL 解码直到稳定，切断 %252e%252e -> %2e%2e -> .. 的多重编码链。"""
+    cur = value
+    for _ in range(rounds):
+        try:
+            nxt = urllib.parse.unquote(cur)
+        except Exception:
+            break
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _escapes_root_by_normalize(value: str) -> bool:
+    """规范化后判断相对路径是否逃出工作区根。
+
+    覆盖特征匹配抓不到的变体：多重 URL 编码、全角斜杠（．．／）、重复斜杠、末尾 ..。
+    只对"相对路径"下结论；绝对路径的归属判断需要显式配置的沙箱根，此处不臆测。
+    """
+    if not value:
+        return False
+    decoded = _decode_deep(value)
+    try:
+        decoded = unicodedata.normalize("NFKC", decoded)  # 全角 ／＼ 归一为半角
+    except Exception:
+        pass
+    decoded = decoded.replace("/", os.sep).replace("\\", os.sep)
+    try:
+        norm = os.path.normpath(decoded)
+    except (OSError, ValueError):
+        return True  # 无法规范化：按最坏情况拦截
+    if os.path.isabs(norm):
+        return False
+    return norm == ".." or norm.startswith(".." + os.sep)
 
 
 def _is_path_like_key(key: str) -> bool:
@@ -52,18 +123,75 @@ def _is_url_value(value: str) -> bool:
 
 
 def _find_path_traversal(value: str) -> list[str]:
-    """路径穿越检测：先查字面变体，再 URL 解码一次兜底（%2e%2e%2f 等编码穿越）。"""
+    """路径穿越检测：字面变体 → 多重 URL 解码 → 规范化后判断是否逃出根。
+
+    只做"快速拒绝"，最终防护仍是写工具目标目录的白名单归属判断。
+    """
     if not value:
         return []
     found = [t for t in PATH_TRAVERSAL_PATTERNS if t in value]
     if not found:
-        decoded = urllib.parse.unquote(value)
-        if ".." in decoded:
+        deep = _decode_deep(value)
+        if ".." in deep:
             for t in ("../", "..\\"):
-                if t in decoded:
+                if t in deep:
                     found.append(f"URL编码{t}")
                     break
+    if not found and _escapes_root_by_normalize(value):
+        found.append("规范化逃逸")
     return found
+
+
+def get_sandbox_root() -> str:
+    """沙箱根：写文件类工具的目标必须落在其内。
+
+    来源优先级：GRAPH_SANDBOX_ROOT 环境变量 > security.yaml 的 sandbox_root > 进程工作目录。
+    每次调用动态解析，便于测试隔离，也便于按部署环境把工作区指到别处（例如 D:/workspace）。
+    """
+    raw = (
+        (os.getenv("GRAPH_SANDBOX_ROOT") or "").strip()
+        or str(_SEC_CFG.get("sandbox_root") or "").strip()
+        or _SANDBOX_ROOT_DEFAULT
+    )
+    try:
+        return os.path.realpath(os.path.expanduser(raw))
+    except (OSError, ValueError):
+        return os.path.realpath(_SANDBOX_ROOT_DEFAULT)
+
+
+def _is_within_sandbox(raw_path: str) -> tuple[bool, str]:
+    """唯一可靠判据：规范化后的**真实路径**是否落在沙箱根内。
+
+    顺序：多层解码 → NFKC 归一 → 拒绝控制字符 → 相对路径拼沙箱根
+          → realpath（吃掉 . / .. 并跟随符号链接）→ commonpath 白名单比较。
+    返回 (是否在沙箱内, 原因)；原因只用于审计/排障，禁止拼进指标标签。
+    """
+    if not raw_path:
+        return True, "empty"
+    p = _decode_deep(raw_path)
+    try:
+        p = unicodedata.normalize("NFKC", p)
+    except Exception:
+        pass
+    p = p.replace("/", os.sep).replace("\\", os.sep)
+    if any(ord(c) < 32 for c in p):
+        return False, "control_char"
+    root = get_sandbox_root()
+    try:
+        if not os.path.isabs(p):
+            p = os.path.join(root, p)
+        real = os.path.realpath(p)
+        real_root = os.path.realpath(root)
+    except (OSError, ValueError) as e:
+        return False, f"resolve_error:{type(e).__name__}"
+    try:
+        inside = os.path.commonpath(
+            [os.path.normcase(real), os.path.normcase(real_root)]
+        ) == os.path.normcase(real_root)
+    except ValueError:
+        # Windows 跨盘符无法求公共前缀 → 必然越界（例如沙箱在 D:，目标在 C:）
+        return False, "different_drive"
+    return (True, "ok") if inside else (False, "outside_sandbox")
 
 
 def _is_system_dir_path(path: str) -> bool:
@@ -429,14 +557,22 @@ def guard_pre_check_node(state: AgentState) -> dict:
     if tool_name == "app:launch":
         path = tool_args.get("path", "")
         if path:
+            if len(path) > MAX_PATH_ARG_LENGTH:
+                _record_guard_block("arg_too_long")
+                return {
+                    "last_error": f"Guard拦截: path超长({len(path)}>{MAX_PATH_ARG_LENGTH}字符)",
+                    "error_type": ERROR_TYPE_BUSINESS,
+                }
             traversal = _find_path_traversal(path)
             if traversal:
+                _record_guard_block("path_traversal")
                 return {
                     "last_error": f"Guard拦截: path含路径穿越{traversal}，越界写入风险",
                     "error_type": ERROR_TYPE_SECURITY,
                 }
             found = SHELL_METACHAR_PATTERN.findall(path)
             if found:
+                _record_guard_block("shell_metachar")
                 return {
                     "last_error": f"Guard拦截: path含shell元字符{found}，命令注入风险",
                     "error_type": ERROR_TYPE_SECURITY,
@@ -445,6 +581,7 @@ def guard_pre_check_node(state: AgentState) -> dict:
             if basename not in APPROVED_EXE_WHITELIST:
                 _, ext = os.path.splitext(path)
                 if ext.lower() in HIGH_RISK_EXTENSIONS:
+                    _record_guard_block("high_risk_ext")
                     return {
                         "last_error": f"Guard拦截: 脚本后缀{ext.lower()}不在白名单",
                         "error_type": ERROR_TYPE_SECURITY,
@@ -455,6 +592,7 @@ def guard_pre_check_node(state: AgentState) -> dict:
         if kill_name:
             found = SHELL_METACHAR_PATTERN.findall(kill_name)
             if found:
+                _record_guard_block("shell_metachar")
                 return {
                     "last_error": f"Guard拦截: kill_name含shell元字符{found}",
                     "error_type": ERROR_TYPE_SECURITY,
@@ -465,11 +603,21 @@ def guard_pre_check_node(state: AgentState) -> dict:
             # SSRF 防护 + URL 参数分类
             # 按值分类：值以 http(s):// 开头视为 URL（覆盖 src=https://... 按键名无法识别的情况）
             is_url_val = _is_url_like_key(arg_key) or _is_url_value(arg_val)
+            is_path_key = _is_path_like_key(arg_key)
+            # P0 形状校验：路径/URL 类参数限长（防超长参数打爆正则回溯与日志写入）
+            limit = MAX_PATH_ARG_LENGTH if (is_path_key or is_url_val) else MAX_ARG_LENGTH
+            if len(arg_val) > limit:
+                _record_guard_block("arg_too_long")
+                return {
+                    "last_error": f"Guard拦截: {arg_key}超长({len(arg_val)}>{limit}字符)",
+                    "error_type": ERROR_TYPE_BUSINESS,
+                }
             # 仅"由 HTTP 客户端消费"的工具豁免 shell 元字符（& 是合法查询分隔符）
             # ⚠️ app:launch 的 url 会进入 cmd /c start（desktop-executor.cjs），必须保留元字符检查防命令注入
             http_consumed = tool_name in ("network:request", "browser:execute")
             if is_url_val or tool_name in ("network:request", "browser:search", "browser:execute"):
                 if _is_ssrf_url(arg_val):
+                    _record_guard_block("ssrf")
                     return {
                         "last_error": f"Guard拦截: {arg_key}指向本地/内网地址，SSRF风险，已禁止访问",
                         "error_type": ERROR_TYPE_SECURITY,
@@ -478,21 +626,34 @@ def guard_pre_check_node(state: AgentState) -> dict:
                     # HTTP 客户端消费的 URL：& 是合法查询分隔符，跳过元字符检查
                     continue
             # H10 类#2: 路径型参数禁止 `..` 逃逸（防止写工具越界写文件）
-            if _is_path_like_key(arg_key):
+            if is_path_key:
                 traversal = _find_path_traversal(arg_val)
                 if traversal:
+                    _record_guard_block("path_traversal")
                     return {
                         "last_error": f"Guard拦截: {arg_key}含路径穿越{traversal}，越界写入风险",
                         "error_type": ERROR_TYPE_SECURITY,
                     }
                 # 写文件类工具：禁止写入系统目录（即使不穿越，绝对路径也可能直达 C:\Windows\...）
                 if tool_name in _FILE_WRITE_TOOLS and _is_system_dir_path(arg_val):
+                    _record_guard_block("system_dir")
                     return {
                         "last_error": f"Guard拦截: {arg_key}指向系统目录，禁止写文件工具越界写入",
                         "error_type": ERROR_TYPE_SECURITY,
                     }
+                # 落盘型工具：规范化后的真实路径必须落在沙箱根内（白名单归属判断，
+                # 覆盖符号链接/绝对路径越界写——这是特征匹配永远做不到的那一半）
+                if tool_name in _SANDBOX_WRITE_TOOLS:
+                    inside, why = _is_within_sandbox(arg_val)
+                    if not inside:
+                        _record_guard_block("sandbox_escape")
+                        return {
+                            "last_error": f"Guard拦截: {arg_key}越出工作区({why})，禁止写入沙箱外路径",
+                            "error_type": ERROR_TYPE_SECURITY,
+                        }
             found = SHELL_METACHAR_PATTERN.findall(arg_val)
             if found:
+                _record_guard_block("shell_metachar")
                 return {
                     "last_error": f"Guard拦截: {arg_key}含shell元字符{found}",
                     "error_type": ERROR_TYPE_SECURITY,

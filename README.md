@@ -57,6 +57,38 @@ pnpm dev:server
 - `POST /agent/solve-problems`
 - `GET /yolo/status`
 - `POST /yolo/detect`
+- `POST /yolo/detect-video`
+
+## 文件写入沙箱（安全边界）
+
+写文件类工具（`content:generate` / `algo:plot` / `image:screenshot`）的输出路径必须落在**沙箱根**内。
+判定方式是 `realpath`（跟随符号链接）+ `commonpath`（按路径段比较），因此
+符号链接穿透、跨盘符越界、多重 URL 编码（`%252e%252e%252f`）与全角斜杠（`．．／`）都会被拦截。
+
+沙箱根解析优先级：
+
+1. 环境变量 `GRAPH_SANDBOX_ROOT`（最高，适合容器 / 多环境部署）
+2. `apps/server/config/security.yaml` 的 `sandbox_root`
+3. 进程工作目录（默认，即 `apps/server`）
+
+```bash
+# 部署时指向工作区（示例：D 盘）
+GRAPH_SANDBOX_ROOT=D:/workspace
+```
+
+```yaml
+# apps/server/config/security.yaml
+sandbox_root: "D:/workspace"   # 留空 = 使用进程工作目录
+```
+
+说明：
+
+- 只约束"落盘目标"；`ide:launch` 这类启动工具的 `path` 指向可执行文件，不受沙箱限制。
+- 所有安全拦截都会累加 `graph_security_blocked_total{reason=...}` 指标，
+  `reason` 固定为 7 类（`path_traversal / shell_metachar / ssrf / system_dir / sandbox_escape / arg_too_long / high_risk_ext`），
+  可直接用于告警，例如 `rate(graph_security_blocked_total{reason="path_traversal"}[5m]) > 5`。
+- 记忆体系（`agent_memory` / `memory_signal`）已迁移到 SQLite（`apps/server/data/agent.db`），
+  写入使用 `BEGIN IMMEDIATE` 事务 + WAL，异步节点统一走 `run_in_executor`，不再阻塞事件循环。
 
 ### YOLO 目标检测
 
@@ -276,6 +308,10 @@ VOICE_TIMEOUT_SECONDS=60
 2. 新增会话记录 CRUD、消息记录 CRUD、快捷指令 CRUD、收藏管理 CRUD API
 3. `/chat/agent` 已支持 `conversation_id` + `role_prompt`，可把最近对话历史拼入 Agent 请求，实现轻量上下文记忆
 4. 启动 FastAPI 时会自动初始化本地数据表
+5. 记忆体系（`agent_memory` / `memory_signal`）由 JSON + FileLock 迁移到 SQLite：`BEGIN IMMEDIATE` 事务替代文件锁、WAL 读写并发、异步节点统一 `run_in_executor`
+6. 安全 Guard 路径穿越防护升级：多重 URL 解码 + NFKC 归一 + `normpath` 快速拒绝，再加 `realpath` + `commonpath` 的**沙箱归属判定**（可拦截符号链接穿透与跨盘越界），沙箱根可通过 `GRAPH_SANDBOX_ROOT` / `security.yaml` 配置
+7. 新增安全拦截埋点 `graph_security_blocked_total{reason}`（7 类固定标签），可直接接告警；
+   YOLO 新增 `POST /yolo/detect-video`（扩展名白名单 + 200MB 上限 + 抽帧与帧数上限）
 
 ## 下一步计划
 1. 在桌面端 UI 接入会话列表、快捷指令、收藏面板
