@@ -18,8 +18,28 @@ pytest_plugins = ["pytest_asyncio"]
 from app.api.yolo import router
 from app.services.yolo.service import _COCO_NAMES, YOLODetector
 
-test_app = FastAPI()
-test_app.include_router(router)
+app = FastAPI()
+app.include_router(router)
+
+
+# ---------- 全局状态隔离 ----------
+
+
+@pytest.fixture(autouse=True)
+def _isolate_yolo_detector(monkeypatch):
+    """每个用例都从「单例未构造」开始，消除跨用例状态污染。
+
+    get_yolo_detector() 返回的是模块级全局 _yolo_instance，且永不清空。
+    一旦某个用例触发 _ensure_loaded() 而模型文件不存在，_load() 会把
+    _engine 降级为 "none" 并写入 _load_error；之后再查 /yolo/status 拿到的
+    就是加载失败后的状态，而不是构造时的配置值。
+
+    pytest-randomly 会随机化用例顺序，所以这里必须在每个用例前重置，
+    不能依赖执行顺序（也不能靠排序插件写死顺序）。
+    """
+    from app.services.yolo import service as yolo_service
+
+    monkeypatch.setattr(yolo_service, "_yolo_instance", None)
 
 
 # ---------- 单元测试：NMS ----------
@@ -129,20 +149,29 @@ def test_decode_below_conf():
 
 
 @pytest.mark.asyncio
-async def test_status_endpoint():
-    transport = ASGITransport(app=test_app)
+async def test_status_endpoint(monkeypatch):
+    """未触发加载时的 status 反映构造配置，而不是加载失败后的降级值。
+
+    契约：engine 来自 YOLO_ENGINE（onnx），loaded=False，无 load_error。
+    这里显式声明前置状态——本用例不应依赖其它用例有没有把单例改脏。
+    """
+    from app.services.yolo import service as yolo_service
+
+    monkeypatch.setattr(yolo_service, "_yolo_instance", None)
+    transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         resp = await ac.get("/yolo/status")
         assert resp.status_code == 200
         data = resp.json()
         assert data["engine"] == "onnx"
         assert data["loaded"] is False
+        assert data["error"] == ""  # 从未触发加载 → 无 load_error
         assert data["onnxruntime_available"] is True
 
 
 @pytest.mark.asyncio
 async def test_detect_missing_image_param():
-    transport = ASGITransport(app=test_app)
+    transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         resp = await ac.post("/yolo/detect", json={})
         assert resp.status_code == 400
@@ -150,7 +179,7 @@ async def test_detect_missing_image_param():
 
 @pytest.mark.asyncio
 async def test_detect_model_missing():
-    transport = ASGITransport(app=test_app)
+    transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         resp = await ac.post("/yolo/detect", json={"image_base64": "aGVsbG8="})
         assert resp.status_code == 200
@@ -164,7 +193,7 @@ async def test_detect_model_missing():
 @pytest.mark.asyncio
 async def test_detect_video_rejects_bad_extension():
     """不支持的视频格式应返回明确错误，且不进入模型推理。"""
-    transport = ASGITransport(app=test_app)
+    transport = ASGITransport(app=app)
     files = {"file": ("clip.txt", b"this is not a video", "text/plain")}
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         resp = await ac.post("/yolo/detect-video", files=files)
@@ -177,7 +206,7 @@ async def test_detect_video_rejects_bad_extension():
 
 @pytest.mark.asyncio
 async def test_detect_video_rejects_missing_file():
-    transport = ASGITransport(app=test_app)
+    transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         resp = await ac.post("/yolo/detect-video")
     assert resp.status_code == 422  # FastAPI 缺必填 multipart 文件
@@ -201,7 +230,7 @@ async def test_detect_video_model_missing_fails_gracefully():
     模型缺失/引擎不可用时视频端点应返回 success=False 而非 500。
     用合法扩展名的最小假视频文件（推理失败也在 API 层被捕获）。
     """
-    transport = ASGITransport(app=test_app)
+    transport = ASGITransport(app=app)
     files = {"file": ("clip.mp4", b"\x00\x00\x00\x18ftypmp42fake", "video/mp4")}
     async with AsyncClient(transport=transport, base_url="http://test") as ac:
         resp = await ac.post("/yolo/detect-video", files=files)
