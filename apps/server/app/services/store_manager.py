@@ -32,6 +32,17 @@ def _validate_winget_input(value: str, field_name: str, max_len: int = 256) -> s
     return cleaned
 
 
+def _describe_exc(e: BaseException) -> str:
+    """异常描述，保证非空。
+
+    str(e) 为空的情况真实存在（NotImplementedError()、TimeoutError() 都是空串），
+    此时 error=str(e) 会退化成空字符串：前端只看到「Winget不可用」「搜索失败」，
+    却拿不到任何原因，无法区分「没装 winget」「子进程 API 不可用」「超时」。
+    """
+    msg = str(e).strip()
+    return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
+
+
 _REGISTRY_UNINSTALL_PATHS = [
     (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
     (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
@@ -301,20 +312,32 @@ class StoreResult:
 
 
 async def _run_winget(args: list[str], timeout: float) -> tuple[int, str, str]:
-    proc = await asyncio.create_subprocess_exec(
-        'winget', *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
-        raise
-    stdout = stdout_bytes.decode('utf-8', errors='replace') if stdout_bytes else ''
-    stderr = stderr_bytes.decode('utf-8', errors='replace') if stderr_bytes else ''
-    return proc.returncode or 0, stdout, stderr
+    """执行 winget，返回 (returncode, stdout, stderr)。
+
+    为什么不用 asyncio.create_subprocess_exec：
+    uvicorn 在 Windows 且启用 --reload / 多 worker 时会以 use_subprocess=True
+    强制 WindowsSelectorEventLoopPolicy，而 Selector 事件循环不支持子进程 API，
+    create_subprocess_exec 会抛 NotImplementedError（且 str(e) 为空）。
+    外部表现就是 /store/* 全部返回 "Winget不可用" 而 error 为空，
+    但同一份代码在 Proactor 循环下（如直接 asyncio.run）却完全正常。
+    改用 subprocess.run + asyncio.to_thread：两种事件循环都能工作，
+    也与项目其它同步 CLI 调用的处理方式保持一致。
+    """
+    def _run() -> tuple[int, str, str]:
+        try:
+            p = subprocess.run(
+                ['winget', *args],
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            # 保持上层契约：search_app 等依赖 asyncio.TimeoutError 判定「超时」
+            raise asyncio.TimeoutError() from None
+        stdout = p.stdout.decode('utf-8', errors='replace') if p.stdout else ''
+        stderr = p.stderr.decode('utf-8', errors='replace') if p.stderr else ''
+        return p.returncode or 0, stdout, stderr
+
+    return await asyncio.to_thread(_run)
 
 
 async def search_app(query: str) -> StoreResult:
@@ -349,7 +372,7 @@ async def search_app(query: str) -> StoreResult:
         return StoreResult(
             success=False,
             message="搜索失败",
-            error=str(e)
+            error=_describe_exc(e)
         )
 
 
@@ -560,14 +583,14 @@ async def list_installed() -> StoreResult:
             return StoreResult(
                 success=False,
                 message="获取列表失败",
-                error=stderr
+                error=stderr or f"winget 返回码 {returncode}"
             )
 
     except Exception as e:
         return StoreResult(
             success=False,
             message="获取列表失败",
-            error=str(e)
+            error=_describe_exc(e)
         )
 
 
@@ -624,5 +647,5 @@ async def get_winget_status() -> StoreResult:
         return StoreResult(
             success=False,
             message="Winget不可用",
-            error=str(e)
+            error=_describe_exc(e)
         )

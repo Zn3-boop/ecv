@@ -1,6 +1,12 @@
 """综合功能测试"""
+import sys
+
 import requests
 import json
+
+# Windows 控制台默认 GBK，脚本里有 emoji/中文，会直接 UnicodeEncodeError
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 base_url = 'http://localhost:8000'
 
@@ -30,7 +36,7 @@ def test_screenshot():
         print(f'文件路径: {data.get("file_path")}')
         print(f'尺寸: {data.get("width")}x{data.get("height")}')
         print(f'消息: {data.get("message")}')
-        return True
+        return bool(data.get("success"))
     return False
 
 # 测试2: Winget状态检查
@@ -42,7 +48,7 @@ def test_store_status():
         data = r.json()
         print(f'消息: {data.get("message")}')
         print(f'版本: {data.get("version")}')
-        return True
+        return bool(data.get("success"))
     return False
 
 # 测试3: 搜索应用
@@ -57,7 +63,7 @@ def test_store_search():
         apps = data.get('apps', [])[:3]  # 只显示前3个
         for app in apps:
             print(f'  - {app.get("name")}: {app.get("id")}')
-        return True
+        return bool(data.get("success"))
     return False
 
 # 测试4: 获取已安装应用
@@ -71,7 +77,7 @@ def test_store_list():
         apps = data.get('apps', [])[:5]  # 只显示前5个
         for app in apps:
             print(f'  - {app.get("name")}')
-        return True
+        return bool(data.get("success"))
     return False
 
 # 测试5: 打开PowerPoint
@@ -83,8 +89,9 @@ def test_open_powerpoint():
     if r.status_code == 200:
         data = r.json()
         print(f'识别意图: {data.get("intent")}')
-        print(f'执行结果: {data.get("result")}')
-        return True
+        result = data.get('result') or {}
+        print(f'执行结果: {result}')
+        return bool(result.get('success'))
     return False
 
 # 测试6: 打开Word
@@ -96,8 +103,9 @@ def test_open_word():
     if r.status_code == 200:
         data = r.json()
         print(f'识别意图: {data.get("intent")}')
-        print(f'执行结果: {data.get("result")}')
-        return True
+        result = data.get('result') or {}
+        print(f'执行结果: {result}')
+        return bool(result.get('success'))
     return False
 
 # 测试7: 打开联想应用商店
@@ -109,8 +117,9 @@ def test_lenovo_store():
     if r.status_code == 200:
         data = r.json()
         print(f'识别意图: {data.get("intent")}')
-        print(f'执行结果: {data.get("result")}')
-        return True
+        result = data.get('result') or {}
+        print(f'执行结果: {result}')
+        return bool(result.get('success'))
     return False
 
 # 测试8: 打开Microsoft Store
@@ -122,8 +131,9 @@ def test_microsoft_store():
     if r.status_code == 200:
         data = r.json()
         print(f'识别意图: {data.get("intent")}')
-        print(f'执行结果: {data.get("result")}')
-        return True
+        result = data.get('result') or {}
+        print(f'执行结果: {result}')
+        return bool(result.get('success'))
     return False
 
 # 运行所有测试
