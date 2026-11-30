@@ -84,6 +84,14 @@ sandbox_root: "D:/workspace"   # 留空 = 使用进程工作目录
 说明：
 
 - 只约束"落盘目标"；`ide:launch` 这类启动工具的 `path` 指向可执行文件，不受沙箱限制。
+- 校验在 `_execute_single_tool` 的**单点汇聚处**接线，因此 Graph 节点、`llm/orchestrator`、
+  `POST /tools/execute` 三条执行路径都过同一道闸门（共用同一份 `_guard_pre_check` 实现，规则不会漂移）。
+- 正文类参数（`content` / `body` / `html` / `markdown` / `prompt` / `title` 等）豁免 shell 元字符检查：
+  它们是纯数据载荷、不经过 shell，HTML/Markdown 天然含 `< > & |`，一视同仁地拦会破坏正常内容生成。
+- `/screenshot/capture` 属于**用户资产类**接口，不套用工作区沙箱，而是走独立白名单：
+  用户主目录（`~/Pictures` 等）、沙箱根、进程 cwd、系统临时目录。默认落 `~/Pictures`；
+  显式传入 `output_path` 时若越界（例如 `C:\Windows\System32\x.png`）会被拒绝并返回中文原因——
+  截图要"用户能在相册里找到"，所以不能强行压进 `apps/server` 工作区，但也绝不能任意路径写盘。
 - 所有安全拦截都会累加 `graph_security_blocked_total{reason=...}` 指标，
   `reason` 固定为 7 类（`path_traversal / shell_metachar / ssrf / system_dir / sandbox_escape / arg_too_long / high_risk_ext`），
   可直接用于告警，例如 `rate(graph_security_blocked_total{reason="path_traversal"}[5m]) > 5`。

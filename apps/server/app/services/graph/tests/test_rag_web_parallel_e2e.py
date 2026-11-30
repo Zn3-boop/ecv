@@ -405,13 +405,17 @@ class TestContentGenerateServerSide:
     word → .docx(PK头), html/md/json/txt → 对应文本; 完全不依赖 Electron。"""
 
     @pytest.mark.asyncio
-    async def test_word_docx_written_locally_without_electron(self):
+    async def test_word_docx_written_locally_without_electron(self, monkeypatch):
         """Electron 不启动地场景下, content_type=word 应本地写出有效 .docx(PK zip 头)。"""
         from unittest.mock import AsyncMock, patch
         import tempfile
         from app.services.tools.executor import _execute_single_tool
 
         tmp = tempfile.mkdtemp(prefix="p5_word_")
+        # content:generate 属于落盘型工具，会走 P0 沙箱归属校验；测试临时目录
+        # （通常在 C 盘）与默认沙箱根（进程 cwd，可能在 D 盘）跨盘时会被正确拦截，
+        # 因此必须把沙箱根显式指到本次测试自己的临时目录。
+        monkeypatch.setenv("GRAPH_SANDBOX_ROOT", tmp)
         out_path = tmp + "/report.docx"
         with patch("app.services.tools.executor._guard_dispatch_tool_call", new=AsyncMock(return_value=None)):
             result = await _execute_single_tool("content:generate", {
@@ -437,7 +441,7 @@ class TestContentGenerateServerSide:
         assert head[:2] == b"PK", f"docx 魔数应为 PK, 实际: {head!r}"
 
     @pytest.mark.asyncio
-    async def test_html_and_markdown_and_json_text_formats(self):
+    async def test_html_and_markdown_and_json_text_formats(self, monkeypatch):
         """content_type=html/md/json 应分别写出 .html/.md/.json 文本文件, 内容完整。"""
         from unittest.mock import AsyncMock, patch
         import tempfile
@@ -451,6 +455,8 @@ class TestContentGenerateServerSide:
         ]
         for content_type, ext, content in cases:
             tmp = tempfile.mkdtemp(prefix="p5_fmt_")
+            # 同 test_word_*: 落盘型工具受沙箱归属校验约束，沙箱根需指向本次临时目录。
+            monkeypatch.setenv("GRAPH_SANDBOX_ROOT", tmp)
             out_path = tmp + f"/out{ext}"
             with patch("app.services.tools.executor._guard_dispatch_tool_call", new=AsyncMock(return_value=None)):
                 result = await _execute_single_tool("content:generate", {

@@ -14,6 +14,35 @@ from app.services.tools.executor import execute_tool_calls
 router = APIRouter(prefix="/tools", tags=["tools"])
 
 
+def _tool_result_ok(content_raw: Any) -> bool:
+    """从工具返回体里解析真实成功标记。
+
+    执行器返回的是 JSON 字符串，结构有两种：
+    - 结构化包装：``{"status": "success", "summary": ..., "data": {"ok": true}}``
+    - 兼容旧格式：``{"ok": false, "error": ...}``
+    此前该端点直接把 ``success`` 写死为 True，导致被安全预检拦下的调用
+    也显示成功，前端与调用方无法区分「执行成功」与「被拦截」。
+    """
+    try:
+        parsed = json.loads(content_raw) if isinstance(content_raw, str) else content_raw
+    except Exception:
+        return False
+    if not isinstance(parsed, dict):
+        return False
+    data = parsed.get("data")
+    if isinstance(data, dict):
+        # 安全预检拦截优先判定：即使外层被包装成 status=success，blocked/error 仍代表失败
+        if data.get("blocked") is True:
+            return False
+        if isinstance(data.get("ok"), bool):
+            return bool(data["ok"])
+    if isinstance(parsed.get("ok"), bool):
+        return bool(parsed["ok"])
+    if parsed.get("status") == "success":
+        return True
+    return not parsed.get("error")
+
+
 class ToolDescriptor(BaseModel):
     name: str
     description: str
@@ -97,7 +126,7 @@ async def execute_tools(payload: ToolExecuteRequest):
         return ToolExecuteResponse(success=False, message="没有要执行的命令")
     
     results = []
-    for cmd in payload.commands:
+    for i, cmd in enumerate(payload.commands):
         tool_name = cmd.get("toolName") or cmd.get("tool") or cmd.get("name", "")
         params = cmd.get("params") or cmd.get("arguments") or {}
         
@@ -112,10 +141,11 @@ async def execute_tools(payload: ToolExecuteRequest):
             }]
             result = await execute_tool_calls(tool_calls)
             if result:
+                content_raw = result[0].get("content", "")
                 results.append({
                     "tool": tool_name,
-                    "success": True,
-                    "result": result[0].get("content", ""),
+                    "success": _tool_result_ok(content_raw),
+                    "result": content_raw,
                 })
             else:
                 results.append({

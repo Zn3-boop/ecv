@@ -73,22 +73,24 @@ const DesktopTools = {
       
       // 处理 URL 协议（如 baidu://, chrome://, etc.）
       if (targetUrl) {
-        // 直接打开 URL —— cmd 引号内 &|; 不作为分隔符，防命令注入
-        const safeUrl = `"${String(targetUrl).replace(/"/g, '""')}"`
-        spawn('cmd', ['/c', 'start', '', safeUrl], { detached: true, stdio: 'ignore', windowsHide: true })
+        // 直接打开 URL —— 交给 spawn 自行 quoting（windowsVerbatimArguments=false 时
+        // Node 会给含空格的参数加引号并转义内部引号），不要手写 \"\" 造成双重引号
+        spawn('cmd', ['/c', 'start', '', String(targetUrl)], { detached: true, stdio: 'ignore', windowsHide: true })
         return { ok: true, type: 'url', detail: targetUrl, message: `正在打开 ${targetUrl}` }
       }
       
       // 如果是 exe 文件
       if (appPath.match(/\.exe$/i)) {
         // 有额外参数时，使用完整命令
+        // 注意：start 的第 2 个参数是窗口标题，spawn 传空串 '' 即生成 `start "" ...`。
+        // 此前额外多传了一个字面 '""' 参数，导致命令变成 `start "" "" app.exe`（两个空标题），
+        // 虽然 start 会忽略它仍能启动，但审计日志里会误导成"传了两个标题"。
         if (appArgs && appArgs.length > 0) {
-          const fullCmd = `"${appPath}" ${appArgs.join(' ')}`
-          const quotedArgs = appArgs.map((a) => `"${String(a).replace(/"/g, '""')}"`)
-          spawn('cmd', ['/c', 'start', '', '""', appPath, ...quotedArgs], { detached: true, stdio: 'ignore', windowsHide: true })
+          const quotedArgs = appArgs.map((a) => String(a))
+          spawn('cmd', ['/c', 'start', '', appPath, ...quotedArgs], { detached: true, stdio: 'ignore', windowsHide: true })
           return { ok: true, type: 'app_with_args', detail: appPath, args: appArgs, message: `正在启动 ${appPath} ${appArgs.join(' ')}` }
         }
-        spawn('cmd', ['/c', 'start', '', `"${appPath.replace(/"/g, '""')}"`], { detached: true, stdio: 'ignore', windowsHide: true })
+        spawn('cmd', ['/c', 'start', '', appPath], { detached: true, stdio: 'ignore', windowsHide: true })
         return { ok: true, type: 'app', detail: appPath, message: `正在启动 ${appPath}` }
       }
       
@@ -100,14 +102,14 @@ const DesktopTools = {
           shell.openExternal(appPath)
           return { ok: true, type: 'uri', detail: appPath, message: `正在打开 ${appPath}` }
         } catch (e) {
-          // 降级到命令行方式
-          require('child_process').exec(`start "" "${appPath}"`, { windowsHide: true })
+          // 降级到命令行方式（与上面保持一致：交给 spawn quoting，不用 exec 拼串）
+          spawn('cmd', ['/c', 'start', '', appPath], { detached: true, stdio: 'ignore', windowsHide: true })
           return { ok: true, type: 'uri', detail: appPath, message: `正在打开 ${appPath}` }
         }
       }
       
       // 尝试作为命令直接执行
-      spawn('cmd', ['/c', 'start', '', `"${appPath.replace(/"/g, '""')}"`], { detached: true, stdio: 'ignore', windowsHide: true })
+      spawn('cmd', ['/c', 'start', '', appPath], { detached: true, stdio: 'ignore', windowsHide: true })
       return { ok: true, type: 'command', detail: appPath }
     } catch (e) {
       return { ok: false, error: `无法启动应用: ${e.message}` }
@@ -135,7 +137,7 @@ const DesktopTools = {
     // Windows 快捷方式或可执行文件
     if (target.match(/\.(exe|lnk|bat|cmd|ps1)$/i)) {
       try {
-        spawn('cmd', ['/c', 'start', '', `"${target.replace(/"/g, '""')}"`], { detached: true, stdio: 'ignore', windowsHide: true })
+        spawn('cmd', ['/c', 'start', '', target], { detached: true, stdio: 'ignore', windowsHide: true })
         return { ok: true, type: 'app', detail: target }
       } catch (e) {
         return { ok: false, error: `无法启动应用: ${e.message}` }

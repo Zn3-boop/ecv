@@ -199,6 +199,12 @@ _EXEC_MAX_PATH_ARG_LENGTH = 4096
 _EXEC_MAX_ARG_LENGTH = 200_000
 # 落盘型工具：输出路径必须落在沙箱根内（与 graph guard 的 _SANDBOX_WRITE_TOOLS 保持一致）
 _EXEC_SANDBOX_WRITE_TOOLS = ("content:generate", "algo:plot", "image:screenshot")
+# 正文类参数：纯数据载荷（HTML/Markdown/文档正文/提示词），不经过 shell 执行，
+# 天然包含 < > & | 等字符，必须豁免 shell 元字符检查，否则正常内容生成会被误拦。
+_EXEC_TEXT_BODY_KEYS = (
+    "content", "body", "html", "markdown", "md", "text", "prompt",
+    "description", "summary", "title", "note", "reason", "template",
+)
 
 
 def _exec_record_block(reason: str) -> None:
@@ -385,8 +391,11 @@ def _guard_pre_check(tool: str, params: dict[str, Any]) -> dict[str, Any] | None
         if not isinstance(value, str):
             continue
 
-        is_url_val = _exec_is_url_like_key(key) or _is_url_value(value)
         _k = (key or "").lower()
+        _is_text_body = _k in _EXEC_TEXT_BODY_KEYS
+        is_url_val = (not _is_text_body) and (
+            _exec_is_url_like_key(key) or _is_url_value(value)
+        )
         _is_path_key = _k in ("out", "src", "image", "script") or any(
             h in _k for h in ("path", "file", "dir", "folder")
         )
@@ -447,6 +456,10 @@ def _guard_pre_check(tool: str, params: dict[str, Any]) -> dict[str, Any] | None
                         "blocked": True,
                         "suggestion": f"参数 {key} 必须位于工作区（沙箱根）内，请使用相对路径或工作区内绝对路径",
                     }
+
+        # 正文类参数不经 shell 消费，跳过元字符检查（HTML/Markdown 必然含 < > & |）
+        if _is_text_body:
+            continue
 
         for ch in _SHELL_METACHARS:
             if ch in value:
@@ -1328,6 +1341,26 @@ async def _execute_single_tool(name: str, args: dict[str, Any]) -> dict[str, Any
     if validation_error is not None:
         logger.warning(f"[Executor] 参数校验失败: tool={name}, args={json.dumps(args, ensure_ascii=False)[:200]}")
         return validation_error
+
+    # ===== 0-sec. P0: 安全预检层接线（沙箱归属 / 系统目录 / 路径穿越 / SSRF / shell 元字符）=====
+    # 此前 _guard_pre_check 已实现但全文件零调用点 → 写文件类工具的沙箱归属校验实际未生效，
+    # /tools/execute 可把 content:generate 落到工作区之外。此处接线后，Graph、orchestrator、
+    # /tools/execute 三条路径都经过同一道闸门，规则仍收口在 _guard_pre_check 单一实现里。
+    pre_block = _guard_pre_check(original_name or name, args)
+    if pre_block is not None:
+        # 预检返回的是「有 error 即失败」的旧格式，必须补上显式 ok=False：
+        # _wrap_raw_result 用 `raw.get("ok", True)` 取默认值，缺 ok 字段会把拦截
+        # 误包装成 status=success + summary="执行成功"，调用方无法识别拦截。
+        pre_block.setdefault("ok", False)
+        logger.warning(
+            "[Executor] 安全预检拦截: tool=%s type=%s error=%s"
+            % (
+                original_name or name,
+                pre_block.get("error_type", ""),
+                str(pre_block.get("error", ""))[:160],
+            )
+        )
+        return _wrap_raw_result(pre_block, tool_name=original_name or name)
 
     # ===== 0-vision. image:understand 服务端多模态语义理解（不经过 Electron）=====
     if name == "image:understand":
