@@ -643,6 +643,36 @@ def _make_structured_result(
     return result
 
 
+def _make_guard_blocked_result(
+    block: dict[str, Any], tool_name: str = ""
+) -> dict[str, Any]:
+    """
+    P0(Q2): 安全闸门拦截出口 —— 按 schema 统一构造「拒绝」对象。
+
+    背景: 此前拦截出口用 ``block.setdefault("ok", False)`` 就地给上游 dict 打补丁。
+    setdefault 不会覆盖已有值，但它有两个隐患:
+      1) 若上游某天带回矛盾的 ok=True，setdefault 会「保留」它，与 blocked=True 自相矛盾；
+      2) 保留了旧格式零散字段，却没有主动收敛到统一状态枚举。
+    正确心智模型: 拦截出口应当「按 schema 重新构造一个新的拒绝对象」，
+    而不是「修补上游递过来的旧 dict」。让 ok=False / blocked=True / status="blocked"
+    成为写死的绑定向量（Fail-Closed），不可被上游继承、不可被覆盖。
+
+    只按 schema 挑字段透传，绝不用 ``**block`` 整包展开——否则上游矛盾的 ok=True
+    又会被带回来。error_type 保留上游的 security/business 区分；reason 缺省兜底，
+    保证拦截永远有可读原因。
+    """
+    reason = block.get("error") or "参数越界或触发安全策略，已拦截"
+    return {
+        "ok": False,  # 拦截=失败，写死，不继承上游 ok（Fail-Closed）
+        "status": "blocked",  # 统一三态: success / error / blocked
+        "blocked": True,
+        "error": reason,
+        "error_type": block.get("error_type", "security"),
+        "suggestion": block.get("suggestion", "请修改参数后重试"),
+        "tool": tool_name,
+    }
+
+
 def _wrap_raw_result(raw: dict[str, Any], tool_name: str = "") -> dict[str, Any]:
     """
     P0: 将旧格式 ok/data/error 返回值包装为结构化返回体
@@ -1348,19 +1378,23 @@ async def _execute_single_tool(name: str, args: dict[str, Any]) -> dict[str, Any
     # /tools/execute 三条路径都经过同一道闸门，规则仍收口在 _guard_pre_check 单一实现里。
     pre_block = _guard_pre_check(original_name or name, args)
     if pre_block is not None:
-        # 预检返回的是「有 error 即失败」的旧格式，必须补上显式 ok=False：
-        # _wrap_raw_result 用 `raw.get("ok", True)` 取默认值，缺 ok 字段会把拦截
-        # 误包装成 status=success + summary="执行成功"，调用方无法识别拦截。
-        pre_block.setdefault("ok", False)
+        # P0(Q2): 不再用 setdefault 就地打补丁，改为按 schema 统一构造拒绝对象。
+        # 旧写法 `pre_block.setdefault("ok", False)` 会在上游带回矛盾 ok=True 时「保留」它，
+        # 导致 ok=True 与 blocked=True 自相矛盾；统一构造让 ok=False / blocked=True /
+        # status="blocked" 成为写死的 Fail-Closed 绑定向量，不可被上游继承或覆盖。
+        # 消费者侧 _tool_result_ok 仍保留 `data.blocked 优先` 兜底，两层防护缺一不可。
+        blocked_result = _make_guard_blocked_result(
+            pre_block, tool_name=original_name or name
+        )
         logger.warning(
             "[Executor] 安全预检拦截: tool=%s type=%s error=%s"
             % (
                 original_name or name,
-                pre_block.get("error_type", ""),
-                str(pre_block.get("error", ""))[:160],
+                blocked_result.get("error_type", ""),
+                str(blocked_result.get("error", ""))[:160],
             )
         )
-        return _wrap_raw_result(pre_block, tool_name=original_name or name)
+        return _wrap_raw_result(blocked_result, tool_name=original_name or name)
 
     # ===== 0-vision. image:understand 服务端多模态语义理解（不经过 Electron）=====
     if name == "image:understand":
