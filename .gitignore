@@ -1,3 +1,8 @@
+# 仓库根目录整理：调试产物统一收进 debug/（日志不入库）
+debug/*.log
+debug/*.out.log
+debug/*.err.log
+
 # Dependencies
 node_modules/
 venv/
