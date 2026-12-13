@@ -13,6 +13,10 @@
 - 已支持通过环境变量接入真实大模型（默认兼容 OpenRouter Chat Completions）
 - 已新增 `VoiceProvider` 抽象，支持浏览器能力向云端语音 SDK 平滑迁移
 
+## 测试与质量保障
+
+交付测试思路、缺陷报告格式与 R1–R7 回归清单见 [TESTING.md](TESTING.md)。
+
 ## 启动后端
 
 ### 1. 安装 Python 依赖
