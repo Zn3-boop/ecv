@@ -141,11 +141,12 @@ class NodeMetrics:
 
     @staticmethod
     def count_injection_blocked():
-        inc_counter("graph_security_blocked_total", {"reason": "injection"})
+        # reason 收敛到 GUARD_BLOCK_REASONS（checkers.py），避免出现第二套标签值分裂监控
+        inc_counter("graph_security_blocked_total", {"reason": "shell_metachar"})
 
     @staticmethod
     def count_high_risk_blocked():
-        inc_counter("graph_security_blocked_total", {"reason": "high_risk"})
+        inc_counter("graph_security_blocked_total", {"reason": "high_risk_ext"})
 
     @staticmethod
     def count_tool_failure(tool_name: str):
