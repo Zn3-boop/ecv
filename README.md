@@ -325,13 +325,29 @@ VOICE_TIMEOUT_SECONDS=60
 7. 新增安全拦截埋点 `graph_security_blocked_total{reason}`（7 类固定标签），可直接接告警；
    YOLO 新增 `POST /yolo/detect-video`（扩展名白名单 + 200MB 上限 + 抽帧与帧数上限）
 
+## 已完成能力（桌面端）
+
+`apps/desktop`（Electron 37 + React 19）已实现以下能力，主进程见
+[`electron/main.cjs`](apps/desktop/electron/main.cjs)：
+
+- **系统托盘**：常驻托盘图标 + 右键菜单（`new Tray` / `toggleMiniMode`），关窗不退出进程
+- **迷你模式**：360×480 紧凑窗口，托盘菜单一键切换（`MINI_MODE_SIZE`）
+- **开机自启**：`auto-launch` 跨平台注册（`syncAutoLaunch`），开关随窗口偏好持久化（`electron-store`）
+- **窗口置顶**：`setAlwaysOnTop` 随偏好实时生效
+- **系统监控采集**：`systeminformation` 在主进程采集 CPU / 内存 / 进程，自动处置时随请求携带实时快照
+- **本地 VAD**：`electron/main/vad-engine.cjs`（onnxruntime-node）做前端语音端点检测
+
+主进程共 **20 个 IPC handler**，`apps/desktop/src` 下 33 个 ts/tsx 模块。
+
 ## 下一步计划
-1. 在桌面端 UI 接入会话列表、快捷指令、收藏面板
-2. 补 Electron 托盘、置顶、迷你模式、开机自启
-3. 接入真实流式 ASR / 流式 TTS，降低长回复等待时间
-4. 增加播报打断控制与更自然的语音交互状态机
-5. 补桌面控制白名单动作（打开目录、执行诊断、清理缓存）
-6. 增加 shadcn/ui 主题、Vercel 预览版、Stripe 付费授权与 Win/Mac 打包脚本
+
+1. 在桌面端 UI 接入会话列表、快捷指令、收藏面板（接口已就绪，见上）
+2. 接入真实**流式** ASR / 流式 TTS，降低长回复等待时间
+   - 当前 `/voice/transcribe`、`/voice/synthesize`、`/voice/command` 均为一次性请求-响应，
+     前端已有 `vad-engine.cjs` 做端点检测，但后端尚未提供 SSE / WebSocket 流式端点
+3. 增加播报打断控制与更自然的语音交互状态机
+4. 补桌面控制白名单动作（打开目录、执行诊断、清理缓存）
+5. 增加 shadcn/ui 主题、Vercel 预览版、Stripe 付费授权与 Win/Mac 打包脚本
 
 ## 自动处置增强说明
 - Electron 主进程在触发 `/automation/handle-alert` 时，已自动附带实时 `system_context`
