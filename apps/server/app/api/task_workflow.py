@@ -307,10 +307,12 @@ async def execute_task(task: SubTask) -> dict[str, Any]:
             url = task.params.get("url", "")
             
             # 应用完整路径映射
+            # 注意：这里只放系统级公共路径，**不要写死本机用户名**（如 C:\Users\<自己>），
+            # 否则既泄露本机信息又无法在别人机器上工作；用户级安装的路径交给下面的
+            # where/PATH 兜底查找。
             app_paths = {
                 'msedge.exe': r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe',
                 'WINWORD.EXE': r'C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE',
-                'Code.exe': r'C:\Users\13268\AppData\Local\Programs\Microsoft VS Code\Code.exe',
             }
             
             # 如果是简单命令，尝试转换为完整路径
