@@ -33,6 +33,9 @@ class DualIndexStore:
         self._vector_ids: list[str] = []
         self._faiss_index: Any = None
         self._embedding_model: Any = None
+        self._bm25_index: Any = None
+        self._bm25_index_version = -1
+        self._bm25_corpus_version = 0
         self._load_index()
 
     def _load_index(self):
@@ -109,6 +112,7 @@ class DualIndexStore:
         doc = {"content": content, "meta": meta, "chunk_id": chunk_id}
         self._bm25_docs.append(doc)
         self._vector_ids.append(chunk_id)
+        self._bm25_corpus_version += 1
         self._faiss_index = None
         logger.info(f"DualIndexStore: added chunk {chunk_id} v{version}")
         return chunk_id
@@ -129,6 +133,7 @@ class DualIndexStore:
         self._save_index()
         self._bm25_docs = [d for d in self._bm25_docs if d["chunk_id"] != chunk_id]
         self._vector_ids = [vid for vid in self._vector_ids if vid != chunk_id]
+        self._bm25_corpus_version += 1
         self._faiss_index = None
         logger.info(f"DualIndexStore: deleted (soft) chunk {chunk_id}")
         return True
@@ -158,6 +163,7 @@ class DualIndexStore:
             if doc["chunk_id"] == chunk_id:
                 self._bm25_docs[i] = {"content": content, "meta": meta, "chunk_id": chunk_id}
                 break
+        self._bm25_corpus_version += 1
         self._faiss_index = None
         logger.info(f"DualIndexStore: updated chunk {chunk_id} v{old_version}→v{new_version}")
         return True
@@ -238,13 +244,34 @@ class DualIndexStore:
             logger.warning(f"向量检索失败: {e}")
             return []
 
-    def bm25_search(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
+    def _get_bm25_index(self):
+        if self._bm25_index is not None and self._bm25_index_version == self._bm25_corpus_version:
+            return self._bm25_index
         if not self._bm25_docs:
-            return []
+            self._bm25_index = None
+            self._bm25_index_version = self._bm25_corpus_version
+            return None
         try:
             from rank_bm25 import BM25Okapi
             tokenized_corpus = [list(d["content"]) for d in self._bm25_docs]
-            bm25 = BM25Okapi(tokenized_corpus)
+            self._bm25_index = BM25Okapi(tokenized_corpus)
+            self._bm25_index_version = self._bm25_corpus_version
+            logger.info(f"DualIndexStore: BM25 index built: {len(tokenized_corpus)} docs")
+            return self._bm25_index
+        except ImportError:
+            logger.warning("rank-bm25未安装, BM25检索不可用")
+            return None
+        except Exception as e:
+            logger.warning(f"构建BM25索引失败: {e}")
+            return None
+
+    def bm25_search(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
+        if not self._bm25_docs:
+            return []
+        bm25 = self._get_bm25_index()
+        if bm25 is None:
+            return self._keyword_fallback_search(query, top_k)
+        try:
             tokenized_query = list(query)
             scores = bm25.get_scores(tokenized_query)
             ranked = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
@@ -259,8 +286,8 @@ class DualIndexStore:
                     "source": "bm25",
                 })
             return results
-        except ImportError:
-            logger.warning("rank-bm25未安装, BM25检索不可用")
+        except Exception as e:
+            logger.warning(f"BM25检索失败: {e}")
             return self._keyword_fallback_search(query, top_k)
 
     def _keyword_fallback_search(self, query: str, top_k: int = 5) -> list[dict[str, Any]]:
